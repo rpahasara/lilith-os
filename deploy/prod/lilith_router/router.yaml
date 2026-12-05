@@ -24,10 +24,10 @@ hermes_provider: "openai-codex"
 
 # Full-agent provider fallback (every routed turn; after the social fallback above). Hermes switches only on
 # auth / billing / rate-limit / overload / timeout / missing-model errors, retries just the failed model call (no tool
-# re-run) and returns to the primary next turn. GitHub Copilot Free: 200 chat requests/month, overage not permitted
-# (never billed); gpt-4.1 is the free tool-capable model. Disable: full_agent_fallback: []
-full_agent_fallback:
-  - {provider: copilot, model: gpt-4.1}
+# re-run) and returns to the primary next turn. Empty since 2026-11-18: the GitHub Copilot fallback was removed so
+# Gmail-derived content cannot reach a provider that may train on it (see https://info.lilithos.si/privacy/).
+# Any provider added here must be one the privacy policy names and whose model training is off.
+full_agent_fallback: []
 
 recent_turns: 6         # bounded recent context considered by the classifier
 # P-1 trace: turn_id on every decision-log record + one turn-end record. Metadata only, never message text.
