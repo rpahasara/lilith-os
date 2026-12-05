@@ -73,6 +73,17 @@ class ChainTests(unittest.TestCase):
         self.assertNotIn("fallback_model", self.run_with({}, enabled=False))
         self.assertNotIn("fallback_model", self.run_with({}, chain=()))
 
+    def test_deployed_config_is_fail_closed(self):
+        # With the deployed (empty) chain, a primary-provider failure on a native turn has nowhere else to go:
+        # no fallback_model is attached, so Hermes reports the error instead of switching providers.
+        deployed = cfg_from(YAML.read_text(encoding="utf-8"))
+        with mock.patch.object(gi._config, "load", return_value=deployed):
+            native = gi._with_fallback_chain({"owner_memory": True})
+            social = gi._with_fallback_chain({"fallback_model": [CODEX], "mode": "social"})
+        self.assertNotIn("fallback_model", native)
+        # The social lane keeps only its own fallback (back to the primary), nothing added.
+        self.assertEqual(social["fallback_model"], [CODEX])
+
     def test_config_error_leaves_turn_as_is(self):
         with mock.patch.object(gi._config, "load", side_effect=RuntimeError):
             self.assertEqual(gi._with_fallback_chain({"owner_memory": False}), {"owner_memory": False})
