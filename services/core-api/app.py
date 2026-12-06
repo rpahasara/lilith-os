@@ -4003,6 +4003,130 @@ def get_learning_events(kind: str = None, limit: int = 500):
 
 
 # ============================================================================
+# CAREER NOTIFY (Phase A4-c1a): stage-change notifications for a separate sender
+# ============================================================================
+#
+# The career watcher sends the Discord message for a stage change itself today, so it holds the Discord credential.
+# A4 runs the watcher as its own identity, without that credential. These two routes let a separate sender deliver
+# the same messages:
+#   * one scoped credential, LILITH_OS_CAREER_NOTIFY_TOKEN, in header x-lilith-os-career-notify. It opens these two
+#     routes and nothing else. No other credential opens them: not the career-intake or general tokens, not loopback
+#     trust, not the open read or write modes. It cannot record, merge or read anything else;
+#   * GET /career/notifications/pending: a closed projection of pending career stage-change audit rows (the fields of
+#     today's Discord message), over a read-only connection. Rows older than CAREER_NOTIFY_WINDOW_HOURS are expired:
+#     never offered, never changed, so a backlog the old watcher left pending is not delivered late. Rows whose
+#     application no longer exists are skipped, as the old watcher skipped them. Applications erased by FORGET are
+#     never offered; an unreadable or in-progress erasure ledger refuses (503);
+#   * POST /career/notifications/sent: marks pending rows sent, by exact audit id, as /career/intake/notified does.
+#     Only pending career stage-change rows change; a replay changes nothing.
+# Unset or short token: the routes refuse (503) and touch nothing.
+
+CAREER_NOTIFY_HEADER = "x-lilith-os-career-notify"
+_CAREER_NOTIFY_READS = frozenset({"/career/notifications/pending"})
+CAREER_NOTIFY_WINDOW_HOURS = 48
+CAREER_NOTIFY_MAX = 50
+CAREER_NOTIFY_FIELDS = ("audit_id", "application_id", "company", "role", "previous_stage", "new_stage", "confidence",
+                        "created_at")
+_CAREER_NOTIFY_PENDING = ("app = 'career' AND action = 'stage_change'"
+                          " AND json_extract(metadata_json, '$.notification_pending') = 1"
+                          " AND COALESCE(json_extract(metadata_json, '$.notification_sent'), 0) != 1")
+
+
+def _career_notify_decision(credential):
+    """None to allow, or (status, detail). Pure, so it is tested without an HTTP client."""
+    expected = _os.getenv("LILITH_OS_CAREER_NOTIFY_TOKEN", "")
+    if len(expected) < 32:
+        return 503, "CAREER_NOTIFY_UNCONFIGURED"
+    if not isinstance(credential, str) or not _hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8")):
+        return 401, "CAREER_NOTIFY_NOT_AUTHENTICATED"
+    return None
+
+
+def _require_career_notify(credential) -> None:
+    blocked = _career_notify_decision(credential)
+    if blocked:
+        raise HTTPException(status_code=blocked[0], detail=blocked[1])
+
+
+def _career_notify_row(row, guard):
+    """One audit row as a notification, or None to skip it."""
+    audit_id, entity_id, created_at, confidence, before_json, after_json = row
+    try:
+        app_id = int(entity_id)
+        before, after = json.loads(before_json or "{}"), json.loads(after_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    if _world_tombstoned(guard, "career.application", app_id):
+        return None
+    new_stage = after.get("stage")
+    if new_stage not in CAREER_VALID_STAGES:
+        return None
+    previous = before.get("stage")
+    return {"audit_id": audit_id, "application_id": app_id,
+            "company": str(after.get("company") or "Unknown")[:200], "role": str(after.get("role") or "")[:300],
+            "previous_stage": previous if previous in CAREER_VALID_STAGES else None, "new_stage": new_stage,
+            "confidence": float(confidence or 0.0), "created_at": created_at}
+
+
+@app.get("/career/notifications/pending")
+def career_notifications_pending(x_lilith_os_career_notify: str = _Header(default=None)):
+    """Pending career stage-change notifications, oldest first."""
+    _require_career_notify(x_lilith_os_career_notify)
+    try:
+        guard = _world_erasure_guard()
+    except Exception:
+        raise HTTPException(status_code=503, detail="CAREER_NOTIFY_ERASURE_UNAVAILABLE")
+    conn = _learning_ro_conn()
+    try:
+        rows = conn.execute(
+            "SELECT a.id, a.entity_id, a.timestamp, a.confidence, a.before_json, a.after_json FROM os_audit_log a"
+            f" WHERE {_CAREER_NOTIFY_PENDING}"
+            " AND julianday(a.timestamp) >= julianday('now', ?)"
+            " AND EXISTS (SELECT 1 FROM job_applications ja WHERE CAST(ja.id AS TEXT) = a.entity_id)"
+            " ORDER BY a.id LIMIT ?", (f"-{CAREER_NOTIFY_WINDOW_HOURS} hours", CAREER_NOTIFY_MAX)).fetchall()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    finally:
+        conn.close()
+    out = [n for n in (_career_notify_row(r, guard) for r in rows) if n is not None]
+    return {"notifications": out, "window_hours": CAREER_NOTIFY_WINDOW_HOURS}
+
+
+@app.post("/career/notifications/sent")
+def career_notifications_sent(payload: dict = _Body(default=None), x_lilith_os_career_notify: str = _Header(default=None)):
+    """Mark delivered notifications sent, by exact audit id. Only pending career stage-change rows change."""
+    _require_career_notify(x_lilith_os_career_notify)
+    ids = payload.get("audit_ids") if isinstance(payload, dict) else None
+    if not (isinstance(ids, list) and 0 < len(ids) <= CAREER_NOTIFY_MAX
+            and all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids)):
+        raise HTTPException(status_code=400, detail=f"audit_ids must list 1..{CAREER_NOTIFY_MAX} positive integers")
+    if not Path(DB).is_file():   # never create the store
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    conn = _career_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        n = 0
+        for audit_id in sorted(set(ids)):
+            n += conn.execute(
+                "UPDATE os_audit_log SET metadata_json = json_set(COALESCE(metadata_json, '{}'),"
+                " '$.notification_pending', 0, '$.notification_sent', 1)"
+                f" WHERE id = ? AND {_CAREER_NOTIFY_PENDING}", (audit_id,)).rowcount
+        conn.execute("COMMIT")
+        return {"updated": n}
+    except sqlite3.Error:
+        conn.execute("ROLLBACK") if conn.in_transaction else None
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    finally:
+        conn.close()
+
+# ============================================================================
+# END CAREER NOTIFY
+# ============================================================================
+
+
+# ============================================================================
 # CAREER INTAKE (Phase A2): the career watcher's only write path into lilith.db
 # ============================================================================
 #
@@ -4264,128 +4388,4 @@ def career_intake_notified(payload: dict = _Body(default=None), x_lilith_os_care
 
 # ============================================================================
 # END CAREER INTAKE
-# ============================================================================
-
-
-# ============================================================================
-# CAREER NOTIFY (Phase A4-c1a): stage-change notifications for a separate sender
-# ============================================================================
-#
-# The career watcher sends the Discord message for a stage change itself today, so it holds the Discord credential.
-# A4 runs the watcher as its own identity, without that credential. These two routes let a separate sender deliver
-# the same messages:
-#   * one scoped credential, LILITH_OS_CAREER_NOTIFY_TOKEN, in header x-lilith-os-career-notify. It opens these two
-#     routes and nothing else. No other credential opens them: not the career-intake or general tokens, not loopback
-#     trust, not the open read or write modes. It cannot record, merge or read anything else;
-#   * GET /career/notifications/pending: a closed projection of pending career stage-change audit rows (the fields of
-#     today's Discord message), over a read-only connection. Rows older than CAREER_NOTIFY_WINDOW_HOURS are expired:
-#     never offered, never changed, so a backlog the old watcher left pending is not delivered late. Rows whose
-#     application no longer exists are skipped, as the old watcher skipped them. Applications erased by FORGET are
-#     never offered; an unreadable or in-progress erasure ledger refuses (503);
-#   * POST /career/notifications/sent: marks pending rows sent, by exact audit id, as /career/intake/notified does.
-#     Only pending career stage-change rows change; a replay changes nothing.
-# Unset or short token: the routes refuse (503) and touch nothing.
-
-CAREER_NOTIFY_HEADER = "x-lilith-os-career-notify"
-_CAREER_NOTIFY_READS = frozenset({"/career/notifications/pending"})
-CAREER_NOTIFY_WINDOW_HOURS = 48
-CAREER_NOTIFY_MAX = 50
-CAREER_NOTIFY_FIELDS = ("audit_id", "application_id", "company", "role", "previous_stage", "new_stage", "confidence",
-                        "created_at")
-_CAREER_NOTIFY_PENDING = ("app = 'career' AND action = 'stage_change'"
-                          " AND json_extract(metadata_json, '$.notification_pending') = 1"
-                          " AND COALESCE(json_extract(metadata_json, '$.notification_sent'), 0) != 1")
-
-
-def _career_notify_decision(credential):
-    """None to allow, or (status, detail). Pure, so it is tested without an HTTP client."""
-    expected = _os.getenv("LILITH_OS_CAREER_NOTIFY_TOKEN", "")
-    if len(expected) < 32:
-        return 503, "CAREER_NOTIFY_UNCONFIGURED"
-    if not isinstance(credential, str) or not _hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8")):
-        return 401, "CAREER_NOTIFY_NOT_AUTHENTICATED"
-    return None
-
-
-def _require_career_notify(credential) -> None:
-    blocked = _career_notify_decision(credential)
-    if blocked:
-        raise HTTPException(status_code=blocked[0], detail=blocked[1])
-
-
-def _career_notify_row(row, guard):
-    """One audit row as a notification, or None to skip it."""
-    audit_id, entity_id, created_at, confidence, before_json, after_json = row
-    try:
-        app_id = int(entity_id)
-        before, after = json.loads(before_json or "{}"), json.loads(after_json or "{}")
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        return None
-    if _world_tombstoned(guard, "career.application", app_id):
-        return None
-    new_stage = after.get("stage")
-    if new_stage not in CAREER_VALID_STAGES:
-        return None
-    previous = before.get("stage")
-    return {"audit_id": audit_id, "application_id": app_id,
-            "company": str(after.get("company") or "Unknown")[:200], "role": str(after.get("role") or "")[:300],
-            "previous_stage": previous if previous in CAREER_VALID_STAGES else None, "new_stage": new_stage,
-            "confidence": float(confidence or 0.0), "created_at": created_at}
-
-
-@app.get("/career/notifications/pending")
-def career_notifications_pending(x_lilith_os_career_notify: str = _Header(default=None)):
-    """Pending career stage-change notifications, oldest first."""
-    _require_career_notify(x_lilith_os_career_notify)
-    try:
-        guard = _world_erasure_guard()
-    except Exception:
-        raise HTTPException(status_code=503, detail="CAREER_NOTIFY_ERASURE_UNAVAILABLE")
-    conn = _learning_ro_conn()
-    try:
-        rows = conn.execute(
-            "SELECT a.id, a.entity_id, a.timestamp, a.confidence, a.before_json, a.after_json FROM os_audit_log a"
-            f" WHERE {_CAREER_NOTIFY_PENDING}"
-            " AND julianday(a.timestamp) >= julianday('now', ?)"
-            " AND EXISTS (SELECT 1 FROM job_applications ja WHERE CAST(ja.id AS TEXT) = a.entity_id)"
-            " ORDER BY a.id LIMIT ?", (f"-{CAREER_NOTIFY_WINDOW_HOURS} hours", CAREER_NOTIFY_MAX)).fetchall()
-    except sqlite3.Error:
-        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
-    finally:
-        conn.close()
-    out = [n for n in (_career_notify_row(r, guard) for r in rows) if n is not None]
-    return {"notifications": out, "window_hours": CAREER_NOTIFY_WINDOW_HOURS}
-
-
-@app.post("/career/notifications/sent")
-def career_notifications_sent(payload: dict = _Body(default=None), x_lilith_os_career_notify: str = _Header(default=None)):
-    """Mark delivered notifications sent, by exact audit id. Only pending career stage-change rows change."""
-    _require_career_notify(x_lilith_os_career_notify)
-    ids = payload.get("audit_ids") if isinstance(payload, dict) else None
-    if not (isinstance(ids, list) and 0 < len(ids) <= CAREER_NOTIFY_MAX
-            and all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids)):
-        raise HTTPException(status_code=400, detail=f"audit_ids must list 1..{CAREER_NOTIFY_MAX} positive integers")
-    if not Path(DB).is_file():   # never create the store
-        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
-    conn = _career_conn()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        n = 0
-        for audit_id in sorted(set(ids)):
-            n += conn.execute(
-                "UPDATE os_audit_log SET metadata_json = json_set(COALESCE(metadata_json, '{}'),"
-                " '$.notification_pending', 0, '$.notification_sent', 1)"
-                f" WHERE id = ? AND {_CAREER_NOTIFY_PENDING}", (audit_id,)).rowcount
-        conn.execute("COMMIT")
-        return {"updated": n}
-    except sqlite3.Error:
-        conn.execute("ROLLBACK") if conn.in_transaction else None
-        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
-    finally:
-        conn.close()
-
-# ============================================================================
-# END CAREER NOTIFY
 # ============================================================================
