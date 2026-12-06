@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Career entity resolver through the Core API (Phase A2b). Replaces entity_resolver.main(); opens no database.
 
-It reuses the resolver's decision code unchanged (imported from the installed entity_resolver.py): which records are
-ambiguous, the deterministic score, the model check, the confidence thresholds and the keeper choice. Only reading
-and merging are different:
+It reuses the resolver's decision code (imported from the installed entity_resolver.py): which records are ambiguous,
+the deterministic score, the model check, the confidence thresholds and the keeper choice. Reading and merging are
+different, and so is one decision: a model-derived match is never merged automatically.
   1. the applications and their activities come from POST /career/resolver/snapshot (a closed, read-only projection
      of exactly what load_apps / load_activities read), instead of a database connection;
   2. the pass is decided exactly as before, and prints the same PROPOSE / REVIEW lines;
-  3. with --apply, the pass's auto-apply merges (confidence >= 0.95) go to POST /career/resolver/merge as one batch,
-     which is one transaction, as the old pass was. Each merge carries the revisions of the two records it was decided
-     on. The API does not trust this script's confidence: it recomputes the deterministic evidence, checks the
-     revisions, the keeper rule and protection (FORGET tombstones, owner-asserted beliefs), then does what
-     merge_apps() did and writes the same entity_merge audit row in the same transaction. Review-level proposals are
+  3. with --apply, the pass's strong deterministic merges (source python) go to POST /career/resolver/merge as one
+     batch, which is one transaction, as the old pass was. Each merge carries the revisions of the two records it was
+     decided on. Model-derived matches (medium evidence) are printed as REVIEW and never sent, whatever confidence
+     the model gave. The API does not trust this script: it recomputes the evidence and applies its own policy; a
+     merge it does not allow automatically is reported as HELD and changes nothing. Review-level proposals are
      printed and never applied, as before;
   4. if the API refuses or cannot be reached, nothing from the pass is applied, the script exits non-zero, and the
      next pass decides again from a fresh snapshot. A replayed merge is reported as already applied, not repeated.
@@ -84,7 +84,8 @@ def decide(res, apps: list, activities: dict, revisions: dict, out=print) -> tup
         if not decision or decision["decision"] != "merge" or decision["confidence"] < 0.85:
             continue
         counts["proposals"] += 1
-        auto_apply_eligible = decision["confidence"] >= 0.95
+        # Model confidence is never authorization: only strong deterministic matches are merged automatically.
+        auto_apply_eligible = decision["confidence"] >= 0.95 and source == "python"
         if source == "lilith":
             counts["lilith"] += 1
         keep_id, remove_id = res.choose_keeper(a, aa, b, bb)
@@ -110,6 +111,9 @@ def run(res, client, apply: bool, out=print) -> int:
             out(f"ENTITY RESOLVER DEFERRED merges={len(deferred)}")
         result = client.merge(merges[:MAX_MERGES])
         applied = result["applied"] + result["already_applied"]
+        for r in result["results"]:
+            if r["status"] == "held":
+                out(f"HELD {r['remove_id']} -> {r['keep_id']} reason={r.get('reason', '')}")
     out("ENTITY RESOLVER OK "
         f"ambiguous={counts['ambiguous']} proposals={counts['proposals']} python={counts['python']} "
         f"lilith={counts['lilith']} model_calls={counts['model_calls']} applied={applied} "

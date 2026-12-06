@@ -4275,23 +4275,27 @@ def career_intake_notified(payload: dict = _Body(default=None), x_lilith_os_care
 #     not the career-intake credential, not the general write token, and loopback trust does NOT apply;
 #   * the snapshot is a closed projection of the columns the resolver reads, over a read-only connection, with one
 #     revision digest per application;
-#   * TRUST BOUNDARY. The caller's confidence and reason are recorded as its claim, never as authorization. The API
-#     recomputes the resolver's deterministic evidence from the stored rows and accepts a merge only if:
-#       - both records still have the revisions the decision was made on (else 409, stale);
-#       - at least one of the two is ambiguous (unknown company or generic role), as in the resolver;
-#       - source=python: the recomputed score is >= 8; source=lilith: the recomputed score is >= 2 with strong
-#         context (same thread, compatible role, subject overlap or same company), the resolver's own gate for
-#         asking the model;
-#       - the keeper is the one the resolver's keeper rule chooses;
-#       - neither application is protected: no FORGET tombstone in the World Model erasure ledger (and the ledger is
-#         readable; otherwise the route refuses), and no owner-asserted or verified World Model belief about it;
+#   * TRUST BOUNDARY. The caller's confidence and reason are recorded as its claim, never as authorization. Only
+#     strong deterministic matches, evaluated independently here, can be merged automatically:
+#       - both records must still have the revisions the decision was made on (else 409, stale: decide again);
+#       - source must be python: model-derived (medium-evidence) matches stay reviewable proposals (403 if sent);
+#       - at least one record is ambiguous, the recomputed score is >= 8 and the keeper is the one the resolver's
+#         keeper rule chooses (else 403: an honest resolver never sends it);
+#       - then the API's own, stricter policy, under which a merge is applied or HELD (reported, nothing changed):
+#         neither record is protected (FORGET tombstone, owner-asserted or verified belief); neither has World Model
+#         beliefs (identity supersession does not exist yet, so a merge would orphan them); the companies and roles
+#         do not conflict; the evidence is anchored (same thread in the same account, or the same company) and is
+#         still >= 8 without the recruiter signal or a cross-account thread match; and the ambiguous record has no
+#         competing candidate that also scores >= 8;
 #     so arbitrary or unrelated applications cannot be merged, whatever the caller claims;
-#   * a merge batch (one resolver pass) is one BEGIN IMMEDIATE transaction: all of it commits or none of it does;
+#   * a merge batch (one resolver pass) is one BEGIN IMMEDIATE transaction; the erasure guard is read under the write
+#     lock and again before COMMIT, and any change rolls the whole pass back;
 #   * each merge does what merge_apps() did (activities and application events move to the keeper; the keeper takes
 #     the furthest stage; the duplicate application row is removed) and writes the same entity_merge audit row in the
-#     same transaction. The audit row's metadata also records everything needed to reverse it exactly: the removed
-#     row, the keeper's prior stage and last_activity, and the ids of the activities and events that moved. Activities
-#     (the source evidence) and events are moved, never deleted;
+#     same transaction. The audit row's metadata also records the evidence the API recomputed and a reversal record:
+#     the removed row in full, the keeper's prior stage and last_activity, the moved activity and event ids, and
+#     digests of the keeper's full post-merge state. Activities (the source evidence) and events are moved, never
+#     deleted. The internal reversal (no route) refuses unless that post-merge state is unchanged;
 #   * a replayed merge whose audit row already exists is reported as already_applied and not repeated.
 # Unset or short token: the routes refuse (503) and touch nothing.
 
@@ -4307,10 +4311,10 @@ _RESOLVER_OCCUPATIONS = {"analyst": "analyst", "architect": "architect", "engine
                          "specialist": "specialist"}
 _RESOLVER_SUBJECT_STOP = {"the", "a", "an", "and", "for", "to", "your", "application", "job", "role", "position",
                           "interview", "recruitment"}
-_RESOLVER_STRONG_CONTEXT = {"same_thread", "compatible_role", "subject_overlap", "same_company"}
 RESOLVER_AUTO_APPLY_CONFIDENCE = 0.95
 _RESOLVER_PYTHON_SCORE = 8
-_RESOLVER_MODEL_SCORE = 2
+_RESOLVER_RECRUITER_POINTS = 4   # entity_resolver.deterministic_score's weight for same_recruiter
+_RESOLVER_THREAD_POINTS = 6      # ... and for same_thread
 _RESOLVER_MAX_MERGES = 50
 _RESOLVER_MAX_APPLICATIONS = 2000
 _RESOLVER_APPLICATION_FIELDS = ("id", "role_title", "stage", "company_id", "company", "source_account",
@@ -4528,33 +4532,105 @@ class _ResolverRefused(Exception):
     pass
 
 
+def _resolver_world_beliefs(conn, app_id) -> bool:
+    has_world = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'world_belief'").fetchone()
+    return bool(has_world and conn.execute(
+        "SELECT 1 FROM world_belief WHERE entity_type = 'career.application' AND entity_id = ? LIMIT 1",
+        (str(app_id),)).fetchone())
+
+
+def _resolver_all_activities(conn) -> dict:
+    """Every application's compared activities, in load_activities order, in one query."""
+    out = {}
+    for r in conn.execute("SELECT application_id, id, activity_type, title, source_message_id, source_thread_id,"
+                          " confidence FROM career_activities ORDER BY application_id, occurred_at ASC, id ASC"):
+        out.setdefault(r[0], []).append(dict(zip(_RESOLVER_ACTIVITY_FIELDS, r[1:])))
+    return out
+
+
 def _resolver_check(conn, guard, merge, apps, acts):
-    """The API's own decision. Raises _ResolverConflict (stale) or _ResolverRefused (not allowed)."""
+    """The API's own decision on one merge.
+
+    Raises _ResolverConflict (stale: decide again) or _ResolverRefused (a request an honest resolver never sends).
+    Returns (score, reasons, held): held is None when the merge may be applied automatically, otherwise the reason it
+    stays a reviewable proposal. A held merge changes nothing."""
     keep_id, remove_id = merge["keep_id"], merge["remove_id"]
     if (_resolver_revision(apps[keep_id], acts[keep_id]) != merge["keep_revision"]
             or _resolver_revision(apps[remove_id], acts[remove_id]) != merge["remove_revision"]):
         raise _ResolverConflict(f"merge {remove_id} -> {keep_id}: records changed since the snapshot")
-    for app_id in (keep_id, remove_id):
-        why = _resolver_protection(conn, guard, app_id)
-        if why:
-            raise _ResolverRefused(f"application {app_id} is protected ({why})")
     a, b = apps[keep_id], apps[remove_id]
+    if merge["source"] != "python":
+        raise _ResolverRefused(f"merge {remove_id} -> {keep_id}: model-derived matches are reviewable proposals, "
+                               "never automatic merges")
     if not (_resolver_ambiguous(a) or _resolver_ambiguous(b)):
         raise _ResolverRefused(f"merge {remove_id} -> {keep_id}: neither record is ambiguous")
     score, reasons = _resolver_score(a, acts[keep_id], b, acts[remove_id])
-    if merge["source"] == "python":
-        ok = score >= _RESOLVER_PYTHON_SCORE
-    else:
-        ok = score >= _RESOLVER_MODEL_SCORE and bool(set(reasons) & _RESOLVER_STRONG_CONTEXT)
-    if not ok:
+    if score < _RESOLVER_PYTHON_SCORE:
         raise _ResolverRefused(f"merge {remove_id} -> {keep_id}: recomputed evidence too weak "
                                f"(score {score}, {'+'.join(reasons) or 'none'})")
     if _resolver_keeper(a, acts[keep_id], b, acts[remove_id]) != (keep_id, remove_id):
         raise _ResolverRefused(f"merge {remove_id} -> {keep_id}: the keeper rule keeps the other record")
-    return score, reasons
+
+    # From here on the request is what the resolver would send; the API's stricter policy decides whether it is
+    # applied automatically or stays a reviewable proposal.
+    for app_id in (keep_id, remove_id):
+        why = _resolver_protection(conn, guard, app_id)
+        if why:
+            return score, reasons, f"application {app_id} is protected ({why})"
+    for app_id in (keep_id, remove_id):
+        if _resolver_world_beliefs(conn, app_id):
+            return score, reasons, (f"application {app_id} has World Model beliefs; identity supersession is not "
+                                    "available yet, so a merge would orphan them")
+    acct_a, acct_b = _resolver_norm(a.get("source_account")), _resolver_norm(b.get("source_account"))
+    same_account = bool(acct_a) and acct_a == acct_b
+    independent = score
+    if "same_recruiter" in reasons:
+        independent -= _RESOLVER_RECRUITER_POINTS        # a recruiter or sender address handles many applications
+    if "same_thread" in reasons and not same_account:
+        independent -= _RESOLVER_THREAD_POINTS           # thread ids are per mailbox: a match across accounts is chance
+    anchored = ("same_thread" in reasons and same_account) or "same_company" in reasons
+    if a.get("company_id") and b.get("company_id") and a["company_id"] != b["company_id"]:
+        return score, reasons, "the two records name different companies"
+    roles = (a.get("role_title"), b.get("role_title"))
+    if (all(r not in _RESOLVER_GENERIC_ROLES for r in roles)
+            and not _resolver_role_compatible(*roles)):
+        return score, reasons, "the two records name conflicting roles"
+    if not anchored or independent < _RESOLVER_PYTHON_SCORE:
+        return score, reasons, (f"independent evidence too weak for an automatic merge (score {score}, "
+                                f"{independent} without recruiter or cross-account signals)")
+    everyone = _resolver_applications(conn)
+    every_act = _resolver_all_activities(conn)
+    for x in (a, b):
+        if not _resolver_ambiguous(x):
+            continue
+        for y in everyone:
+            if y["id"] in (keep_id, remove_id):
+                continue
+            other, _ = _resolver_score(x, every_act.get(x["id"], []), y, every_act.get(y["id"], []))
+            if other >= _RESOLVER_PYTHON_SCORE:
+                return score, reasons, f"application {x['id']} has a competing candidate ({y['id']})"
+    return score, reasons, None
 
 
-def _resolver_apply_merge(conn, merge, guard=None) -> str:
+def _resolver_rows_digest(conn, sql, args) -> str:
+    rows = conn.execute(sql, args).fetchall()
+    return _hashlib.sha256(json.dumps(rows, default=str, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _resolver_keeper_state(conn, keep_id) -> dict:
+    """Digests of the keeper's full row, every activity and every application event it holds (all columns)."""
+    return {
+        "keeper_row": _resolver_rows_digest(conn, "SELECT * FROM job_applications WHERE id = ?", (keep_id,)),
+        "keeper_activities": _resolver_rows_digest(
+            conn, "SELECT * FROM career_activities WHERE application_id = ? ORDER BY id", (keep_id,)),
+        "keeper_events": _resolver_rows_digest(
+            conn, "SELECT * FROM career_events WHERE entity_type = 'job_application' AND entity_id = ? ORDER BY id",
+            (keep_id,)),
+    }
+
+
+def _resolver_apply_merge(conn, merge, guard=None) -> tuple:
+    """(status, reason): applied, already_applied, or held (nothing changed)."""
     keep_id, remove_id = merge["keep_id"], merge["remove_id"]
     present = {r[0] for r in conn.execute("SELECT id FROM job_applications WHERE id IN (?, ?)", (keep_id, remove_id))}
     if present == {keep_id}:
@@ -4563,12 +4639,14 @@ def _resolver_apply_merge(conn, merge, guard=None) -> str:
             " AND entity_type = 'job_application' AND entity_id = ? AND after_json = ? LIMIT 1",
             (str(keep_id), _resolver_merge_record(keep_id, remove_id))).fetchone()
         if done:
-            return "already_applied"
+            return "already_applied", None
     if present != {keep_id, remove_id}:
         raise _ResolverConflict(f"merge {remove_id} -> {keep_id}: application missing")
     apps = {a["id"]: a for a in _resolver_applications(conn, (keep_id, remove_id))}
     acts = {i: _resolver_activities(conn, i) for i in (keep_id, remove_id)}
-    score, reasons = _resolver_check(conn, guard, merge, apps, acts)
+    score, reasons, held = _resolver_check(conn, guard, merge, apps, acts)
+    if held:
+        return "held", held
     before_payload = json.dumps({
         "keep_id": keep_id, "remove_id": remove_id,
         "keep": _resolver_safe_summary(apps[keep_id], acts[keep_id]),
@@ -4593,19 +4671,27 @@ def _resolver_apply_merge(conn, merge, guard=None) -> str:
     metadata = {"resolver": "entity_resolver", "merge_source": merge["source"],
                 "verified": {"score": score, "reasons": reasons, "claimed_confidence": merge["confidence"]},
                 "reversal": {"removed_row": removed_row, "keeper_before": keeper_before,
-                             "moved_activity_ids": moved_activities, "moved_event_ids": moved_events}}
+                             "moved_activity_ids": moved_activities, "moved_event_ids": moved_events,
+                             "post_merge": _resolver_keeper_state(conn, keep_id)}}
     conn.execute(
         "INSERT INTO os_audit_log(app, action, entity_type, entity_id, actor, confidence, reason, before_json, after_json,"
         " reversible, metadata_json) VALUES ('career', 'entity_merge', 'job_application', ?, ?, ?, ?, ?, ?, 1, ?)",
         (str(keep_id), merge["source"], merge["confidence"], merge["reason"], before_payload,
          _resolver_merge_record(keep_id, remove_id), json.dumps(metadata, ensure_ascii=False)))
-    return "applied"
+    return "applied", None
 
 
 def _resolver_reverse_merge(conn, audit_id, guard=None) -> dict:
-    """Undo one entity_merge exactly, inside the caller's transaction. Not exposed as a route: who may reverse a merge
-    is a separate decision. Refuses, changing nothing, if anything the merge touched has changed since, or if the
-    removed application was erased by FORGET (a reversal must never restore erased data)."""
+    """Undo one entity_merge exactly, inside the caller's write transaction. Internal only: no route, no new authority.
+
+    It refuses, changing nothing, unless the world is exactly as the merge left it:
+      * the merge was not already reversed and no later merge involves either application;
+      * the keeper's full row, every activity and every application event it holds still match the digests taken
+        when the merge committed (so a later stage change, new activity, edited activity or changed event refuses);
+      * the moved activities and events are still on the keeper;
+      * neither application was erased by FORGET or has an owner-asserted or verified belief (owner confirmation or
+        independent verification after the merge refuses).
+    A reversal therefore never overwrites newer information and never restores erased data."""
     row = conn.execute("SELECT entity_id, after_json, metadata_json FROM os_audit_log WHERE id = ? AND app = 'career'"
                        " AND action = 'entity_merge'", (audit_id,)).fetchone()
     if not row:
@@ -4614,23 +4700,26 @@ def _resolver_reverse_merge(conn, audit_id, guard=None) -> dict:
                     " AND entity_id = ? LIMIT 1", (str(audit_id),)).fetchone():
         raise _ResolverConflict(f"audit {audit_id} was already reversed")
     rev = json.loads(row[2] or "{}").get("reversal")
-    if not rev:
-        raise _ResolverConflict(f"audit {audit_id} carries no reversal record")
+    if not rev or "post_merge" not in rev:
+        raise _ResolverConflict(f"audit {audit_id} carries no complete reversal record")
     record = json.loads(row[1])
     keep_id, remove_id = record["kept_application_id"], record["removed_application_id"]
-    if _world_tombstoned(guard, "career.application", remove_id):
-        raise _ResolverRefused(f"application {remove_id} was erased by FORGET; it is not restored")
+    for app_id in (keep_id, remove_id):
+        why = _resolver_protection(conn, guard, app_id)
+        if why:
+            raise _ResolverRefused(f"application {app_id} is protected ({why}); the merge is not reversed")
+    for later in conn.execute("SELECT entity_id, after_json FROM os_audit_log WHERE app = 'career'"
+                              " AND action = 'entity_merge' AND id > ?", (audit_id,)):
+        ids = set(json.loads(later[1]).values()) if later[1] else set()
+        if {keep_id, remove_id} & ids:
+            raise _ResolverConflict(f"a later merge involves application {keep_id} or {remove_id}")
     if conn.execute("SELECT 1 FROM job_applications WHERE id = ?", (remove_id,)).fetchone():
         raise _ResolverConflict(f"application {remove_id} exists again")
     if not conn.execute("SELECT 1 FROM job_applications WHERE id = ?", (keep_id,)).fetchone():
         raise _ResolverConflict(f"keeper {keep_id} is gone")
+    if _resolver_keeper_state(conn, keep_id) != rev["post_merge"]:
+        raise _ResolverConflict(f"keeper {keep_id} changed since the merge (its row, activities or events)")
     ids, evs = rev["moved_activity_ids"], rev["moved_event_ids"]
-    if ids and conn.execute("SELECT count(*) FROM career_activities WHERE application_id = ? AND id IN (%s)"
-                            % ",".join("?" * len(ids)), (keep_id, *ids)).fetchone()[0] != len(ids):
-        raise _ResolverConflict("a moved activity changed or was removed since the merge")
-    if evs and conn.execute("SELECT count(*) FROM career_events WHERE entity_type = 'job_application' AND entity_id = ?"
-                            " AND id IN (%s)" % ",".join("?" * len(evs)), (keep_id, *evs)).fetchone()[0] != len(evs):
-        raise _ResolverConflict("a moved event changed or was removed since the merge")
     removed = rev["removed_row"]
     cols = list(removed)
     conn.execute("INSERT INTO job_applications(%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
@@ -4650,6 +4739,33 @@ def _resolver_reverse_merge(conn, audit_id, guard=None) -> dict:
         " 0, ?)", (str(audit_id), f"Reversed entity merge {remove_id} -> {keep_id}", row[1],
                    json.dumps({"restored_application_id": remove_id}), json.dumps({"reversed_audit_id": audit_id})))
     return {"restored_application_id": remove_id, "keeper_id": keep_id}
+
+
+def _resolver_guarded(work):
+    """Run work(conn, guard) in one BEGIN IMMEDIATE transaction under a consistent erasure guard.
+
+    The guard is read after the write lock is held and read again just before COMMIT. If an erasure started or
+    completed in between (the guard changed, became unreadable or shows a pending erasure), everything rolls back."""
+    conn = _career_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            guard = _resolver_erasure_guard()
+            out = work(conn, guard)
+            if _resolver_erasure_guard() != guard:
+                raise HTTPException(status_code=409, detail="CAREER_RESOLVER_ERASURE_CHANGED")
+            conn.execute("COMMIT")
+            return out
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
+def _resolver_reverse(audit_id) -> dict:
+    """Internal entry point for one reversal (no route). Who may reverse a merge is a separate decision."""
+    return _resolver_guarded(lambda conn, guard: _resolver_reverse_merge(conn, audit_id, guard))
 
 
 @app.post("/career/resolver/snapshot")
@@ -4679,7 +4795,8 @@ def career_resolver_snapshot(payload: dict = _Body(default=None),
 @app.post("/career/resolver/merge")
 def career_resolver_merge(payload: dict = _Body(default=None),
                           x_lilith_os_career_resolver: str = _Header(default=None)):
-    """Apply one resolver pass's merges in one transaction, each one checked independently by the API."""
+    """Apply one resolver pass's merges in one transaction, each one decided independently by the API. Merges that
+    the API's policy does not allow automatically are reported as held and change nothing."""
     _require_career_resolver_auth(x_lilith_os_career_resolver)
     raw = payload.get("merges") if isinstance(payload, dict) else None
     if not (isinstance(raw, list) and 0 < len(raw) <= _RESOLVER_MAX_MERGES):
@@ -4688,29 +4805,26 @@ def career_resolver_merge(payload: dict = _Body(default=None),
     used = [i for m in merges for i in (m["keep_id"], m["remove_id"])]
     if len(used) != len(set(used)):
         raise HTTPException(status_code=400, detail="an application may take part in only one merge per pass")
-    guard = _resolver_erasure_guard()
-    conn = _career_conn()
+
+    def work(conn, guard):
+        out = []
+        for m in merges:
+            status, reason = _resolver_apply_merge(conn, m, guard)
+            out.append({"keep_id": m["keep_id"], "remove_id": m["remove_id"], "status": status,
+                        **({"reason": reason} if reason else {})})
+        return out
+
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            results = [{"keep_id": m["keep_id"], "remove_id": m["remove_id"],
-                        "status": _resolver_apply_merge(conn, m, guard)} for m in merges]
-            conn.execute("COMMIT")
-        except _ResolverConflict as exc:
-            conn.execute("ROLLBACK")
-            raise HTTPException(status_code=409, detail=f"CAREER_RESOLVER_CONFLICT: {exc}")
-        except _ResolverRefused as exc:
-            conn.execute("ROLLBACK")
-            raise HTTPException(status_code=403, detail=f"CAREER_RESOLVER_REFUSED: {exc}")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+        results = _resolver_guarded(work)
+    except _ResolverConflict as exc:
+        raise HTTPException(status_code=409, detail=f"CAREER_RESOLVER_CONFLICT: {exc}")
+    except _ResolverRefused as exc:
+        raise HTTPException(status_code=403, detail=f"CAREER_RESOLVER_REFUSED: {exc}")
     except sqlite3.Error:
         raise HTTPException(status_code=503, detail="CAREER_RESOLVER_STORE_UNAVAILABLE")
-    finally:
-        conn.close()
     return {"results": results, "applied": sum(r["status"] == "applied" for r in results),
-            "already_applied": sum(r["status"] == "already_applied" for r in results)}
+            "already_applied": sum(r["status"] == "already_applied" for r in results),
+            "held": sum(r["status"] == "held" for r in results)}
 
 # ============================================================================
 # END CAREER RESOLVER

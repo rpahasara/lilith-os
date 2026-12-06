@@ -84,7 +84,7 @@ def main():
     print(f"CAREER NOTIFY stage_changes={len(changes)} discord_sent={sent}")
     if get_metric(output, "career") > 0:
         print(f"CAREER CHANGED new_career={get_metric(output, 'career')} resolver=run")
-        run([RESOLVER, "--apply"])
+        run([RESOLVER])  # dry run: automatic merging stays off until World Model identity supersession exists
     else:
         print("CAREER UNCHANGED resolver=skipped model_calls=0")
     print(datetime.now(timezone.utc).isoformat(), "CAREER WATCH OK")
