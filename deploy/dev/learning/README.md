@@ -43,8 +43,10 @@ The PROD router mirror is deliberately not edited, because it records what PROD 
 ## Not in this PR
 
 - The learning ledger (`cognitive_memory.db`) stays the worker's own store. Its custody is part of the A4 design.
-- Other direct readers (career views inside the Core API itself, the router's world context) are covered by the A4
-  inventory, not here.
+- Router and Hermes clients that call the Core API over loopback without a token (world context, appraisal,
+  commitments, timeline, social preferences, the gateway integration, the commitment sync and owner-memory scripts)
+  are not database readers. Their move to scoped credentials, before loopback trust is removed, is part of the A4
+  design.
 
 ## Tests
 
