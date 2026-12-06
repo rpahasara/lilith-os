@@ -1,11 +1,15 @@
 # ADR-0017: The owner accepts corrections to owner-personal career information
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-06
 - **Owners:** Project maintainers; owner decision of 2026-12-06
 - **Related:** ADR-0002, ADR-0003, ADR-0004, ADR-0007, ADR-0009, ADR-0013;
   ledger EPI-11; `services/authority-dev`; owner-memory control (15B2b-B);
   relationship-origin correction (PRs #374, #375)
+
+> **Accepted by the owner on 2026-12-06.** Acceptance records the decision only. It authorizes no correction,
+> signer change, deployment, runtime change or data movement; each of those still needs its own reviewed change and
+> approval.
 
 ## Context
 
