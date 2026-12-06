@@ -51,10 +51,12 @@ class CareerResolverClient:
             raise ResolverError(f"{path} refused: HTTP {status} {out.get('detail', '') if isinstance(out, dict) else ''}")
         return out
 
-    def snapshot(self) -> tuple[list, dict]:
-        """(applications, {application_id: activities}) as entity_resolver.load_apps / load_activities return them."""
+    def snapshot(self) -> tuple[list, dict, dict]:
+        """(applications, {id: activities}, {id: revision}). The first two are what entity_resolver.load_apps /
+        load_activities return; each merge is bound to the revisions it was decided on."""
         out = self._call("/career/resolver/snapshot", {})
-        return out["applications"], {int(k): v for k, v in out["activities"].items()}
+        return (out["applications"], {int(k): v for k, v in out["activities"].items()},
+                {int(k): v for k, v in out["revisions"].items()})
 
     def merge(self, merges: list) -> dict:
         """Apply one pass's merges. More than MAX_MERGES is refused rather than split, so a pass stays one transaction."""

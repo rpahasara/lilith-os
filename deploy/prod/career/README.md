@@ -89,16 +89,35 @@ merges through two more routes, with a credential of its own.
   deterministic score, model check, thresholds and keeper choice. It prints the same `PROPOSE`, `REVIEW` and
   `ENTITY RESOLVER OK` lines.
 - **The snapshot** is the closed projection that `load_apps` and `load_activities` read (no message bodies or
-  payloads), over a read-only connection.
+  payloads), over a read-only connection, plus a revision (a SHA-256 digest) for each application and its activities.
+- **The API decides, not the caller.** A merge's claimed confidence is recorded but never authorizes it: the model's
+  answer and the script's constants are not trusted. For every merge the API:
+  - checks that both revisions still match (otherwise 409, decide again from a fresh snapshot);
+  - refuses (403) a record erased by FORGET (a World Model tombstone) or one with an owner-asserted or verified belief;
+    an unreadable or in-progress erasure ledger refuses every merge (503);
+  - recomputes the resolver's deterministic evidence: at least one record must be ambiguous, and the pair must score 8
+    or more (`python`), or 2 or more with strong context (`lilith`); unrelated or unambiguous applications are refused
+    (403) whatever confidence is claimed;
+  - requires the resolver's keeper rule (the better record is kept).
+  The evidence code is a port of the resolver's and is tested against it.
 - **One transaction per pass.** The pass's auto-apply merges go to `POST /career/resolver/merge` as one batch, in one
   `BEGIN IMMEDIATE` transaction, as the old pass was. Each merge repoints activities and application events, keeps the
   furthest stage, removes the duplicate application row and writes the `entity_merge` audit row (`reversible=1`, the
   same before/after payloads) in the same transaction. Removing the duplicate row is the resolver's existing
   behaviour, unchanged here. It is not a deletion mechanism: the route only merges two existing applications.
+- **Evidence is kept.** Merges never rewrite a company, role, recruiter or source. Every activity (the source evidence)
+  is kept and moved to the kept application. The audit row records the API's recomputed evidence and a reversal record:
+  the removed row in full, the kept row's stage and last activity before the merge, and the moved activity and event
+  ids.
+- **Reversible.** `_resolver_reverse_merge` restores the removed row (same id and timestamps), moves its activities
+  and events back, restores the kept row, and writes an `entity_merge_reversed` audit row. It refuses if the merge was
+  already reversed, if the moved records changed since, or if the removed application was erased by FORGET: a reversal
+  never resurrects erased data. It has no route: who may reverse a merge is a separate decision. The reversal record
+  is a copy of career data, so it falls within the scope of the career FORGET extension.
 - **Only auto-apply merges.** The route refuses merges below confidence 0.95. Review-level proposals are printed and
   never applied, as before.
 - **Retry.** A replayed merge whose audit row exists is reported as `already_applied` and not repeated. A merge whose
-  records are gone is a conflict (409) and the whole pass is refused. If the API refuses or is unreachable, nothing
+  records are gone or changed is a conflict (409) and the whole pass is refused. If the API refuses or is unreachable, nothing
   from the pass is applied, the script exits non-zero, and the next pass decides again from a fresh snapshot.
 - **Ingestion during a merge** cannot leave an activity on a removed application: both run under `BEGIN IMMEDIATE`,
   and the merge repoints whatever activities exist when it commits.
@@ -112,9 +131,12 @@ are not scheduled and are out of scope.
   concurrency, rollback and parity.
 - `services/core-api/tests/test_career_intake_client.py` runs the client, ingestion and watcher end to end against
   the handlers.
-- `services/core-api/tests/test_career_resolver.py` covers the resolver credential, the snapshot, validation, merge
-  semantics, atomicity, replay, concurrency (identical passes, and ingestion racing a merge), failure recovery, and
-  parity: the preserved `entity_resolver.py` and the API resolver run on identical databases over two passes and must
-  print the same lines and leave identical tables.
+- `services/core-api/tests/test_career_resolver.py` covers the resolver credential, the snapshot, validation, the
+  trust boundary (claimed confidence never authorizes; unrelated and unambiguous pairs, stale revisions, the keeper
+  rule, FORGET tombstones, owner-asserted beliefs and an unreadable ledger), merge semantics and retained evidence,
+  exact reversal, atomicity, replay, concurrency (identical passes, and ingestion racing a merge), failure recovery,
+  and parity: the preserved `entity_resolver.py` and the API resolver run on identical databases over two passes and
+  must print the same lines and leave identical tables; the API's evidence code must equal the resolver's over
+  thousands of generated pairs.
 
 Both use synthetic data only.

@@ -4149,30 +4149,54 @@ def career_intake_notified(payload: dict = _Body(default=None), x_lilith_os_care
 # ============================================================================
 #
 # entity_resolver.py used to open lilith.db itself, read every application, and (with --apply) merge duplicate
-# applications in one transaction per pass. Its decision logic (deterministic score, model check, keeper choice) is
-# unchanged and stays in the resolver. Only reading and merging move here:
+# applications in one transaction per pass. Its candidate search and model check stay in the resolver; reading and
+# merging move here, and the API decides independently whether a merge is allowed:
 #   * one narrowly scoped credential, LILITH_OS_CAREER_RESOLVER_TOKEN, in header x-lilith-os-career-resolver; it is
 #     not the career-intake credential, not the general write token, and loopback trust does NOT apply;
-#   * the snapshot is a closed projection of the columns the resolver reads, over a read-only connection;
+#   * the snapshot is a closed projection of the columns the resolver reads, over a read-only connection, with one
+#     revision digest per application;
+#   * TRUST BOUNDARY. The caller's confidence and reason are recorded as its claim, never as authorization. The API
+#     recomputes the resolver's deterministic evidence from the stored rows and accepts a merge only if:
+#       - both records still have the revisions the decision was made on (else 409, stale);
+#       - at least one of the two is ambiguous (unknown company or generic role), as in the resolver;
+#       - source=python: the recomputed score is >= 8; source=lilith: the recomputed score is >= 2 with strong
+#         context (same thread, compatible role, subject overlap or same company), the resolver's own gate for
+#         asking the model;
+#       - the keeper is the one the resolver's keeper rule chooses;
+#       - neither application is protected: no FORGET tombstone in the World Model erasure ledger (and the ledger is
+#         readable; otherwise the route refuses), and no owner-asserted or verified World Model belief about it;
+#     so arbitrary or unrelated applications cannot be merged, whatever the caller claims;
 #   * a merge batch (one resolver pass) is one BEGIN IMMEDIATE transaction: all of it commits or none of it does;
-#   * each merge does exactly what merge_apps() did, and its entity_merge audit row is written in the same
-#     transaction; the audit "before" summary is built here, from the rows being merged;
-#   * only auto-apply merges (confidence >= 0.95, as the resolver required) are accepted; review-level proposals
-#     never reach this route;
-#   * a replayed merge whose audit row already exists is reported as already_applied and not repeated; a merge whose
-#     records are gone is a conflict, and the whole batch is refused (409) so the next pass re-reads.
+#   * each merge does what merge_apps() did (activities and application events move to the keeper; the keeper takes
+#     the furthest stage; the duplicate application row is removed) and writes the same entity_merge audit row in the
+#     same transaction. The audit row's metadata also records everything needed to reverse it exactly: the removed
+#     row, the keeper's prior stage and last_activity, and the ids of the activities and events that moved. Activities
+#     (the source evidence) and events are moved, never deleted;
+#   * a replayed merge whose audit row already exists is reported as already_applied and not repeated.
 # Unset or short token: the routes refuse (503) and touch nothing.
 
 CAREER_RESOLVER_HEADER = "x-lilith-os-career-resolver"
 # entity_resolver.STAGE_ORDER (it differs from the intake order: terminal stages are 99, unknown stages 0).
 _RESOLVER_STAGE_ORDER = {"discovered": 0, "applied": 1, "recruiter_contact": 2, "screening": 3, "assessment": 4,
                          "interview": 5, "final_interview": 6, "offer": 7, "rejected": 99, "withdrawn": 99, "closed": 99}
+_RESOLVER_AMBIGUOUS_COMPANIES = {None, "", "Unknown"}
+_RESOLVER_GENERIC_ROLES = {None, "", "Unknown Role", "DevOps", "your application", "application", "position",
+                           "opportunity"}
+_RESOLVER_OCCUPATIONS = {"analyst": "analyst", "architect": "architect", "engineer": "engineer",
+                         "developer": "developer", "consultant": "consultant", "administrator": "administrator",
+                         "specialist": "specialist"}
+_RESOLVER_SUBJECT_STOP = {"the", "a", "an", "and", "for", "to", "your", "application", "job", "role", "position",
+                          "interview", "recruitment"}
+_RESOLVER_STRONG_CONTEXT = {"same_thread", "compatible_role", "subject_overlap", "same_company"}
 RESOLVER_AUTO_APPLY_CONFIDENCE = 0.95
+_RESOLVER_PYTHON_SCORE = 8
+_RESOLVER_MODEL_SCORE = 2
 _RESOLVER_MAX_MERGES = 50
 _RESOLVER_MAX_APPLICATIONS = 2000
 _RESOLVER_APPLICATION_FIELDS = ("id", "role_title", "stage", "company_id", "company", "source_account",
                                 "recruiter_id", "recruiter_email", "recruiter_name")
 _RESOLVER_ACTIVITY_FIELDS = ("id", "activity_type", "title", "source_message_id", "source_thread_id", "confidence")
+_RESOLVER_PROTECTED_EPISTEMIC = ("USER_ASSERTED", "VERIFIED")
 
 
 def _require_career_resolver_auth(credential) -> None:
@@ -4183,13 +4207,113 @@ def _require_career_resolver_auth(credential) -> None:
         raise HTTPException(status_code=401, detail="CAREER_RESOLVER_NOT_AUTHENTICATED")
 
 
-def _resolver_applications(conn) -> list:
+# ---- the resolver's deterministic evidence, recomputed here (entity_resolver.py, function for function) ----
+
+def _resolver_norm(value):
+    return re.sub(r"\s+", " ", (value or "").strip().lower())
+
+
+def _resolver_norm_role(value):
+    value = _resolver_norm(value).replace("/", " ").replace("-", " ")
+    value = re.sub(r"\b(senior|sr|junior|jr)\b", "", value)
+    value = re.sub(r"\b(engineer|engineering)\b", "", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _resolver_occupation(original):
+    lower = _resolver_norm(original)
+    for token, family in _RESOLVER_OCCUPATIONS.items():
+        if token in lower:
+            return family
+    if "site reliability" in lower or lower == "sre":
+        return "sre"
+    return None
+
+
+def _resolver_role_compatible(a, b):
+    if not a or not b or a in _RESOLVER_GENERIC_ROLES or b in _RESOLVER_GENERIC_ROLES:
+        return False
+    na, nb = _resolver_norm_role(a), _resolver_norm_role(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    oa, ob = _resolver_occupation(a), _resolver_occupation(b)
+    if oa and ob and oa != ob:
+        return False
+    for family in ("devops", "cloud", "security"):
+        if family in na and family in nb:
+            return bool(oa and ob and oa == ob)
+    return False
+
+
+def _resolver_overlap_score(a, b):
+    if not a or not b:
+        return 0
+    overlap = ((set(re.findall(r"[a-z0-9]+", _resolver_norm(a))) - _RESOLVER_SUBJECT_STOP)
+               & (set(re.findall(r"[a-z0-9]+", _resolver_norm(b))) - _RESOLVER_SUBJECT_STOP))
+    return 2 if len(overlap) >= 3 else 1 if overlap else 0
+
+
+def _resolver_score(app_a, act_a, app_b, act_b):
+    """entity_resolver.deterministic_score."""
+    score, reasons = 0, []
+    ta = {x["source_thread_id"] for x in act_a if x.get("source_thread_id")}
+    tb = {x["source_thread_id"] for x in act_b if x.get("source_thread_id")}
+    if ta and tb and ta & tb:
+        score += 6
+        reasons.append("same_thread")
+    ea, eb = _resolver_norm(app_a.get("recruiter_email")), _resolver_norm(app_b.get("recruiter_email"))
+    if ea and eb and ea == eb:
+        score += 4
+        reasons.append("same_recruiter")
+    if _resolver_role_compatible(app_a.get("role_title"), app_b.get("role_title")):
+        score += 3
+        reasons.append("compatible_role")
+    sa = {_resolver_norm(x["title"]) for x in act_a if x.get("title")}
+    sb = {_resolver_norm(x["title"]) for x in act_b if x.get("title")}
+    best = max([_resolver_overlap_score(x, y) for x in sa for y in sb] or [0])
+    if best:
+        score += best
+        reasons.append("subject_overlap")
+    sta, stb = app_a.get("stage"), app_b.get("stage")
+    if sta and stb and abs(_RESOLVER_STAGE_ORDER.get(sta, 0) - _RESOLVER_STAGE_ORDER.get(stb, 0)) <= 3:
+        score += 1
+        reasons.append("stage_progression")
+    if app_a.get("company_id") and app_b.get("company_id") and app_a["company_id"] == app_b["company_id"]:
+        score += 5
+        reasons.append("same_company")
+    return score, reasons
+
+
+def _resolver_ambiguous(app_row):
+    return app_row.get("company") in _RESOLVER_AMBIGUOUS_COMPANIES or app_row.get("role_title") in _RESOLVER_GENERIC_ROLES
+
+
+def _resolver_quality(app_row, activities):
+    return ((5 if app_row.get("company") not in _RESOLVER_AMBIGUOUS_COMPANIES else 0)
+            + (4 if app_row.get("role_title") not in _RESOLVER_GENERIC_ROLES else 0)
+            + (2 if app_row.get("recruiter_email") else 0) + min(len(activities), 5))
+
+
+def _resolver_keeper(a, aa, b, bb):
+    """entity_resolver.choose_keeper: (keep_id, remove_id)."""
+    qa, qb = _resolver_quality(a, aa), _resolver_quality(b, bb)
+    if qa != qb:
+        return (a["id"], b["id"]) if qa > qb else (b["id"], a["id"])
+    return min(a["id"], b["id"]), max(a["id"], b["id"])
+
+
+# ---- reads ----
+
+def _resolver_applications(conn, ids=None) -> list:
     """entity_resolver.load_apps, column for column."""
+    where, args = ("", ()) if ids is None else (" WHERE ja.id IN (%s)" % ",".join("?" * len(ids)), tuple(ids))
     rows = conn.execute(
         "SELECT ja.id, ja.role_title, ja.stage, ja.company_id, c.name AS company, ja.source_account, ja.recruiter_id,"
         " p.email AS recruiter_email, p.name AS recruiter_name FROM job_applications ja"
-        " LEFT JOIN companies c ON c.id = ja.company_id LEFT JOIN people p ON p.id = ja.recruiter_id"
-        " ORDER BY ja.id").fetchall()
+        " LEFT JOIN companies c ON c.id = ja.company_id LEFT JOIN people p ON p.id = ja.recruiter_id" + where +
+        " ORDER BY ja.id", args).fetchall()
     return [dict(zip(_RESOLVER_APPLICATION_FIELDS, r)) for r in rows]
 
 
@@ -4199,6 +4323,13 @@ def _resolver_activities(conn, app_id) -> list:
         "SELECT id, activity_type, title, source_message_id, source_thread_id, confidence FROM career_activities"
         " WHERE application_id = ? ORDER BY occurred_at ASC, id ASC", (app_id,)).fetchall()
     return [dict(zip(_RESOLVER_ACTIVITY_FIELDS, r)) for r in rows]
+
+
+def _resolver_revision(app_row, activities) -> str:
+    """Digest of exactly what the resolver decides on. Any change to the record or its activities changes it."""
+    body = json.dumps({"application": app_row, "activities": activities}, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+    return _hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def _resolver_safe_summary(app_row, activities) -> dict:
@@ -4212,6 +4343,32 @@ def _resolver_safe_summary(app_row, activities) -> dict:
     }
 
 
+# ---- protection: Privacy/FORGET and owner-asserted state ----
+
+def _resolver_erasure_guard():
+    try:
+        return _world_erasure_guard()
+    except Exception:
+        raise HTTPException(status_code=503, detail="CAREER_RESOLVER_ERASURE_LEDGER_UNREADABLE")
+
+
+def _resolver_protection(conn, guard, app_id):
+    """Why this application may not take part in a merge, or None."""
+    if _world_tombstoned(guard, "career.application", app_id):
+        return "erased by FORGET"
+    has_world = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'world_belief'").fetchone()
+    if has_world and conn.execute(
+            "SELECT 1 FROM world_belief WHERE entity_type = 'career.application' AND entity_id = ?"
+            " AND epistemic_state IN (?, ?) LIMIT 1", (str(app_id), *_RESOLVER_PROTECTED_EPISTEMIC)).fetchone():
+        return "owner-asserted or verified"
+    return None
+
+
+# ---- merge ----
+
+_REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _resolver_merge_item(raw) -> dict:
     if not isinstance(raw, dict):
         raise HTTPException(status_code=400, detail="each merge must be an object")
@@ -4221,17 +4378,22 @@ def _resolver_merge_item(raw) -> dict:
             raise HTTPException(status_code=400, detail=f"{name} must be a positive integer")
     if keep == remove:
         raise HTTPException(status_code=400, detail="keep_id and remove_id must differ")
+    for name in ("keep_revision", "remove_revision"):
+        if not isinstance(raw.get(name), str) or not _REVISION_RE.match(raw[name]):
+            raise HTTPException(status_code=400, detail=f"{name} must be the snapshot's revision digest")
     if raw.get("source") not in ("python", "lilith"):
         raise HTTPException(status_code=400, detail="source must be python or lilith")
     conf = raw.get("confidence")
     if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0.0 <= float(conf) <= 1.0:
         raise HTTPException(status_code=400, detail="confidence must be a number from 0 to 1")
     if float(conf) < RESOLVER_AUTO_APPLY_CONFIDENCE:
-        raise HTTPException(status_code=400, detail="only auto-apply merges (confidence >= 0.95) are accepted")
+        raise HTTPException(status_code=400, detail="only auto-apply merges (claimed confidence >= 0.95) are accepted")
     reason = raw.get("reason")
     if not isinstance(reason, str) or len(reason) > 300:
         raise HTTPException(status_code=400, detail="reason must be a string of at most 300 characters")
-    return {"keep_id": keep, "remove_id": remove, "source": raw["source"], "confidence": float(conf), "reason": reason}
+    return {"keep_id": keep, "remove_id": remove, "keep_revision": raw["keep_revision"],
+            "remove_revision": raw["remove_revision"], "source": raw["source"], "confidence": float(conf),
+            "reason": reason}
 
 
 def _resolver_merge_record(keep_id, remove_id) -> str:
@@ -4242,8 +4404,37 @@ class _ResolverConflict(Exception):
     pass
 
 
-def _resolver_apply_merge(conn, merge) -> str:
-    """entity_resolver.merge_apps plus its entity_merge audit row, statement for statement."""
+class _ResolverRefused(Exception):
+    pass
+
+
+def _resolver_check(conn, guard, merge, apps, acts):
+    """The API's own decision. Raises _ResolverConflict (stale) or _ResolverRefused (not allowed)."""
+    keep_id, remove_id = merge["keep_id"], merge["remove_id"]
+    if (_resolver_revision(apps[keep_id], acts[keep_id]) != merge["keep_revision"]
+            or _resolver_revision(apps[remove_id], acts[remove_id]) != merge["remove_revision"]):
+        raise _ResolverConflict(f"merge {remove_id} -> {keep_id}: records changed since the snapshot")
+    for app_id in (keep_id, remove_id):
+        why = _resolver_protection(conn, guard, app_id)
+        if why:
+            raise _ResolverRefused(f"application {app_id} is protected ({why})")
+    a, b = apps[keep_id], apps[remove_id]
+    if not (_resolver_ambiguous(a) or _resolver_ambiguous(b)):
+        raise _ResolverRefused(f"merge {remove_id} -> {keep_id}: neither record is ambiguous")
+    score, reasons = _resolver_score(a, acts[keep_id], b, acts[remove_id])
+    if merge["source"] == "python":
+        ok = score >= _RESOLVER_PYTHON_SCORE
+    else:
+        ok = score >= _RESOLVER_MODEL_SCORE and bool(set(reasons) & _RESOLVER_STRONG_CONTEXT)
+    if not ok:
+        raise _ResolverRefused(f"merge {remove_id} -> {keep_id}: recomputed evidence too weak "
+                               f"(score {score}, {'+'.join(reasons) or 'none'})")
+    if _resolver_keeper(a, acts[keep_id], b, acts[remove_id]) != (keep_id, remove_id):
+        raise _ResolverRefused(f"merge {remove_id} -> {keep_id}: the keeper rule keeps the other record")
+    return score, reasons
+
+
+def _resolver_apply_merge(conn, merge, guard=None) -> str:
     keep_id, remove_id = merge["keep_id"], merge["remove_id"]
     present = {r[0] for r in conn.execute("SELECT id FROM job_applications WHERE id IN (?, ?)", (keep_id, remove_id))}
     if present == {keep_id}:
@@ -4255,12 +4446,22 @@ def _resolver_apply_merge(conn, merge) -> str:
             return "already_applied"
     if present != {keep_id, remove_id}:
         raise _ResolverConflict(f"merge {remove_id} -> {keep_id}: application missing")
-    by_id = {a["id"]: a for a in _resolver_applications(conn) if a["id"] in (keep_id, remove_id)}
+    apps = {a["id"]: a for a in _resolver_applications(conn, (keep_id, remove_id))}
+    acts = {i: _resolver_activities(conn, i) for i in (keep_id, remove_id)}
+    score, reasons = _resolver_check(conn, guard, merge, apps, acts)
     before_payload = json.dumps({
         "keep_id": keep_id, "remove_id": remove_id,
-        "keep": _resolver_safe_summary(by_id[keep_id], _resolver_activities(conn, keep_id)),
-        "remove": _resolver_safe_summary(by_id[remove_id], _resolver_activities(conn, remove_id)),
+        "keep": _resolver_safe_summary(apps[keep_id], acts[keep_id]),
+        "remove": _resolver_safe_summary(apps[remove_id], acts[remove_id]),
     }, ensure_ascii=False)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(job_applications)")]
+    removed_row = dict(zip(cols, conn.execute("SELECT * FROM job_applications WHERE id = ?", (remove_id,)).fetchone()))
+    keeper_before = dict(zip(("stage", "last_activity"), conn.execute(
+        "SELECT stage, last_activity FROM job_applications WHERE id = ?", (keep_id,)).fetchone()))
+    moved_activities = [r[0] for r in conn.execute(
+        "SELECT id FROM career_activities WHERE application_id = ? ORDER BY id", (remove_id,))]
+    moved_events = [r[0] for r in conn.execute(
+        "SELECT id FROM career_events WHERE entity_type = 'job_application' AND entity_id = ? ORDER BY id", (remove_id,))]
     stages = [r[0] for r in conn.execute("SELECT stage FROM job_applications WHERE id IN (?, ?)", (keep_id, remove_id))]
     best_stage = max(stages, key=lambda x: _RESOLVER_STAGE_ORDER.get(x, 0))
     conn.execute("UPDATE career_activities SET application_id = ? WHERE application_id = ?", (keep_id, remove_id))
@@ -4269,19 +4470,73 @@ def _resolver_apply_merge(conn, merge) -> str:
     conn.execute("UPDATE job_applications SET stage = ?, last_activity = CURRENT_TIMESTAMP WHERE id = ?",
                  (best_stage, keep_id))
     conn.execute("DELETE FROM job_applications WHERE id = ?", (remove_id,))
+    metadata = {"resolver": "entity_resolver", "merge_source": merge["source"],
+                "verified": {"score": score, "reasons": reasons, "claimed_confidence": merge["confidence"]},
+                "reversal": {"removed_row": removed_row, "keeper_before": keeper_before,
+                             "moved_activity_ids": moved_activities, "moved_event_ids": moved_events}}
     conn.execute(
         "INSERT INTO os_audit_log(app, action, entity_type, entity_id, actor, confidence, reason, before_json, after_json,"
         " reversible, metadata_json) VALUES ('career', 'entity_merge', 'job_application', ?, ?, ?, ?, ?, ?, 1, ?)",
         (str(keep_id), merge["source"], merge["confidence"], merge["reason"], before_payload,
-         _resolver_merge_record(keep_id, remove_id),
-         json.dumps({"resolver": "entity_resolver", "merge_source": merge["source"]}, ensure_ascii=False)))
+         _resolver_merge_record(keep_id, remove_id), json.dumps(metadata, ensure_ascii=False)))
     return "applied"
+
+
+def _resolver_reverse_merge(conn, audit_id, guard=None) -> dict:
+    """Undo one entity_merge exactly, inside the caller's transaction. Not exposed as a route: who may reverse a merge
+    is a separate decision. Refuses, changing nothing, if anything the merge touched has changed since, or if the
+    removed application was erased by FORGET (a reversal must never restore erased data)."""
+    row = conn.execute("SELECT entity_id, after_json, metadata_json FROM os_audit_log WHERE id = ? AND app = 'career'"
+                       " AND action = 'entity_merge'", (audit_id,)).fetchone()
+    if not row:
+        raise _ResolverConflict(f"audit {audit_id} is not an entity merge")
+    if conn.execute("SELECT 1 FROM os_audit_log WHERE app = 'career' AND action = 'entity_merge_reversed'"
+                    " AND entity_id = ? LIMIT 1", (str(audit_id),)).fetchone():
+        raise _ResolverConflict(f"audit {audit_id} was already reversed")
+    rev = json.loads(row[2] or "{}").get("reversal")
+    if not rev:
+        raise _ResolverConflict(f"audit {audit_id} carries no reversal record")
+    record = json.loads(row[1])
+    keep_id, remove_id = record["kept_application_id"], record["removed_application_id"]
+    if _world_tombstoned(guard, "career.application", remove_id):
+        raise _ResolverRefused(f"application {remove_id} was erased by FORGET; it is not restored")
+    if conn.execute("SELECT 1 FROM job_applications WHERE id = ?", (remove_id,)).fetchone():
+        raise _ResolverConflict(f"application {remove_id} exists again")
+    if not conn.execute("SELECT 1 FROM job_applications WHERE id = ?", (keep_id,)).fetchone():
+        raise _ResolverConflict(f"keeper {keep_id} is gone")
+    ids, evs = rev["moved_activity_ids"], rev["moved_event_ids"]
+    if ids and conn.execute("SELECT count(*) FROM career_activities WHERE application_id = ? AND id IN (%s)"
+                            % ",".join("?" * len(ids)), (keep_id, *ids)).fetchone()[0] != len(ids):
+        raise _ResolverConflict("a moved activity changed or was removed since the merge")
+    if evs and conn.execute("SELECT count(*) FROM career_events WHERE entity_type = 'job_application' AND entity_id = ?"
+                            " AND id IN (%s)" % ",".join("?" * len(evs)), (keep_id, *evs)).fetchone()[0] != len(evs):
+        raise _ResolverConflict("a moved event changed or was removed since the merge")
+    removed = rev["removed_row"]
+    cols = list(removed)
+    conn.execute("INSERT INTO job_applications(%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
+                 tuple(removed[c] for c in cols))
+    if ids:
+        conn.execute("UPDATE career_activities SET application_id = ? WHERE id IN (%s)" % ",".join("?" * len(ids)),
+                     (remove_id, *ids))
+    if evs:
+        conn.execute("UPDATE career_events SET entity_id = ? WHERE id IN (%s)" % ",".join("?" * len(evs)),
+                     (remove_id, *evs))
+    kb = rev["keeper_before"]
+    conn.execute("UPDATE job_applications SET stage = ?, last_activity = ? WHERE id = ?",
+                 (kb["stage"], kb["last_activity"], keep_id))
+    conn.execute(
+        "INSERT INTO os_audit_log(app, action, entity_type, entity_id, actor, reason, before_json, after_json,"
+        " reversible, metadata_json) VALUES ('career', 'entity_merge_reversed', 'os_audit_log', ?, 'operator', ?, ?, ?,"
+        " 0, ?)", (str(audit_id), f"Reversed entity merge {remove_id} -> {keep_id}", row[1],
+                   json.dumps({"restored_application_id": remove_id}), json.dumps({"reversed_audit_id": audit_id})))
+    return {"restored_application_id": remove_id, "keeper_id": keep_id}
 
 
 @app.post("/career/resolver/snapshot")
 def career_resolver_snapshot(payload: dict = _Body(default=None),
                              x_lilith_os_career_resolver: str = _Header(default=None)):
-    """Every application with the activities the resolver compares, as a closed projection. Read-only."""
+    """Every application with the activities the resolver compares, as a closed projection, plus one revision digest
+    per application. Read-only."""
     _require_career_resolver_auth(x_lilith_os_career_resolver)
     if not DB.exists():
         raise HTTPException(status_code=503, detail="CAREER_RESOLVER_STORE_UNAVAILABLE")
@@ -4292,8 +4547,9 @@ def career_resolver_snapshot(payload: dict = _Body(default=None),
             apps = _resolver_applications(conn)
             if len(apps) > _RESOLVER_MAX_APPLICATIONS:
                 raise HTTPException(status_code=400, detail="SOURCE_TOO_LARGE")
-            return {"applications": apps,
-                    "activities": {str(a["id"]): _resolver_activities(conn, a["id"]) for a in apps}}
+            acts = {a["id"]: _resolver_activities(conn, a["id"]) for a in apps}
+            return {"applications": apps, "activities": {str(k): v for k, v in acts.items()},
+                    "revisions": {str(a["id"]): _resolver_revision(a, acts[a["id"]]) for a in apps}}
         finally:
             conn.close()
     except sqlite3.Error:
@@ -4303,7 +4559,7 @@ def career_resolver_snapshot(payload: dict = _Body(default=None),
 @app.post("/career/resolver/merge")
 def career_resolver_merge(payload: dict = _Body(default=None),
                           x_lilith_os_career_resolver: str = _Header(default=None)):
-    """Apply one resolver pass's auto-apply merges in one transaction."""
+    """Apply one resolver pass's merges in one transaction, each one checked independently by the API."""
     _require_career_resolver_auth(x_lilith_os_career_resolver)
     raw = payload.get("merges") if isinstance(payload, dict) else None
     if not (isinstance(raw, list) and 0 < len(raw) <= _RESOLVER_MAX_MERGES):
@@ -4312,16 +4568,20 @@ def career_resolver_merge(payload: dict = _Body(default=None),
     used = [i for m in merges for i in (m["keep_id"], m["remove_id"])]
     if len(used) != len(set(used)):
         raise HTTPException(status_code=400, detail="an application may take part in only one merge per pass")
+    guard = _resolver_erasure_guard()
     conn = _career_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            results = [{"keep_id": m["keep_id"], "remove_id": m["remove_id"], "status": _resolver_apply_merge(conn, m)}
-                       for m in merges]
+            results = [{"keep_id": m["keep_id"], "remove_id": m["remove_id"],
+                        "status": _resolver_apply_merge(conn, m, guard)} for m in merges]
             conn.execute("COMMIT")
         except _ResolverConflict as exc:
             conn.execute("ROLLBACK")
             raise HTTPException(status_code=409, detail=f"CAREER_RESOLVER_CONFLICT: {exc}")
+        except _ResolverRefused as exc:
+            conn.execute("ROLLBACK")
+            raise HTTPException(status_code=403, detail=f"CAREER_RESOLVER_REFUSED: {exc}")
         except Exception:
             conn.execute("ROLLBACK")
             raise

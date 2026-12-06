@@ -8,8 +8,11 @@ and merging are different:
      of exactly what load_apps / load_activities read), instead of a database connection;
   2. the pass is decided exactly as before, and prints the same PROPOSE / REVIEW lines;
   3. with --apply, the pass's auto-apply merges (confidence >= 0.95) go to POST /career/resolver/merge as one batch,
-     which is one transaction, as the old pass was. The API does what merge_apps() did and writes the same
-     entity_merge audit row in the same transaction. Review-level proposals are printed and never applied, as before;
+     which is one transaction, as the old pass was. Each merge carries the revisions of the two records it was decided
+     on. The API does not trust this script's confidence: it recomputes the deterministic evidence, checks the
+     revisions, the keeper rule and protection (FORGET tombstones, owner-asserted beliefs), then does what
+     merge_apps() did and writes the same entity_merge audit row in the same transaction. Review-level proposals are
+     printed and never applied, as before;
   4. if the API refuses or cannot be reached, nothing from the pass is applied, the script exits non-zero, and the
      next pass decides again from a fresh snapshot. A replayed merge is reported as already applied, not repeated.
 Output keeps the resolver's summary line (ENTITY RESOLVER OK ...).
@@ -36,7 +39,7 @@ def load_resolver():
     return importlib.import_module("entity_resolver")
 
 
-def decide(res, apps: list, activities: dict, out=print) -> tuple[list, dict]:
+def decide(res, apps: list, activities: dict, revisions: dict, out=print) -> tuple[list, dict]:
     """entity_resolver.main()'s pass, over the snapshot. Returns (auto-apply merges, counts)."""
     def acts(app_id):
         return activities.get(app_id, [])
@@ -91,14 +94,15 @@ def decide(res, apps: list, activities: dict, out=print) -> tuple[list, dict]:
         consumed.add(keep_id)
         consumed.add(remove_id)
         if auto_apply_eligible:
-            merges.append({"keep_id": keep_id, "remove_id": remove_id, "source": source,
+            merges.append({"keep_id": keep_id, "remove_id": remove_id, "keep_revision": revisions[keep_id],
+                           "remove_revision": revisions[remove_id], "source": source,
                            "confidence": decision["confidence"], "reason": decision["reason"]})
     return merges, counts
 
 
 def run(res, client, apply: bool, out=print) -> int:
-    apps, activities = client.snapshot()
-    merges, counts = decide(res, apps, activities, out)
+    apps, activities, revisions = client.snapshot()
+    merges, counts = decide(res, apps, activities, revisions, out)
     applied = 0
     if apply and merges:
         deferred = merges[MAX_MERGES:]

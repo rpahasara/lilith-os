@@ -2,16 +2,21 @@
 """Career resolver (Phase A2b): the entity resolver's narrowly scoped read and merge path. TEST_ONLY; synthetic data.
 
 Covers authentication (own credential only: not the career-intake token, not the general write token, no loopback
-trust), the closed read-only snapshot, validation before any write, merge semantics and audit rows, whole-pass
-atomicity, idempotent replay, concurrent merges and concurrent ingestion, failure recovery, and parity with the
-resolver it replaces: the preserved entity_resolver.py is executed against one database and the API resolver against
+trust), the closed read-only snapshot, validation before any write, the trust boundary (the API recomputes the
+evidence; a caller's confidence never authorizes; revisions, keeper rule, FORGET tombstones and owner-asserted
+beliefs), merge semantics and audit rows, exact reversal, whole-pass atomicity, idempotent replay, concurrent merges
+and concurrent ingestion, failure recovery, and parity with the resolver it replaces: the preserved entity_resolver.py is executed against one database and the API resolver against
 another, and every table and output line must match. Handlers are called directly, because CI has no httpx.
 """
 import contextlib
 import hashlib
+import hmac
 import importlib.util
 import io
+import json
 import os
+import random
+import tempfile
 import sqlite3
 import sys
 import threading
@@ -124,7 +129,7 @@ class Base(unittest.TestCase):
         os.environ.pop("LILITH_OS_TRUST_LOOPBACK", None)
 
     def merge(self, merges, cred=TOKEN):
-        return app.career_resolver_merge({"merges": merges}, x_lilith_os_career_resolver=cred)
+        return app.career_resolver_merge({"merges": with_revisions(merges)}, x_lilith_os_career_resolver=cred)
 
     def code(self, fn):
         with self.assertRaises(HTTPException) as caught:
@@ -134,6 +139,28 @@ class Base(unittest.TestCase):
 
 def m(keep, remove, confidence=0.99, source="python", reason="TEST_ONLY same_thread"):
     return {"keep_id": keep, "remove_id": remove, "source": source, "confidence": confidence, "reason": reason}
+
+
+def revisions():
+    try:
+        out = app.career_resolver_snapshot({}, x_lilith_os_career_resolver=TOKEN)
+    except HTTPException:
+        return {}
+    return {int(k): v for k, v in out["revisions"].items()}
+
+
+def with_revisions(merges):
+    """Fill in the current revisions for merges that do not carry their own (a missing record gets a dummy)."""
+    if not isinstance(merges, list):
+        return merges
+    revs = revisions()
+    out = []
+    for x in merges:
+        if isinstance(x, dict) and "keep_revision" not in x and isinstance(x.get("keep_id"), int):
+            x = {**x, "keep_revision": revs.get(x["keep_id"], "0" * 64),
+                 "remove_revision": revs.get(x.get("remove_id"), "0" * 64)}
+        out.append(x)
+    return out
 
 
 class Authentication(Base):
@@ -185,7 +212,10 @@ class Authentication(Base):
 class Snapshot(Base):
     def test_closed_projection_matches_what_the_resolver_reads(self):
         out = app.career_resolver_snapshot({}, x_lilith_os_career_resolver=TOKEN)
-        self.assertEqual(set(out), {"applications", "activities"})
+        self.assertEqual(set(out), {"applications", "activities", "revisions"})
+        self.assertEqual({int(k) for k in out["revisions"]}, {a["id"] for a in out["applications"]})
+        for rev in out["revisions"].values():
+            self.assertRegex(rev, r"^[0-9a-f]{64}$")  # a digest only: it reveals nothing beyond the projection
         for a in out["applications"]:
             self.assertEqual(tuple(a), app._RESOLVER_APPLICATION_FIELDS)
         for acts in out["activities"].values():
@@ -259,7 +289,11 @@ class Semantics(Base):
                           audit["reversible"]), ("career", "entity_merge", "job_application", "1", "python", 1))
         self.assertEqual(app.json.loads(audit["before_json"]), expected_before)
         self.assertEqual(app.json.loads(audit["after_json"]), {"kept_application_id": 1, "removed_application_id": 2})
-        self.assertEqual(app.json.loads(audit["metadata_json"]), {"resolver": "entity_resolver", "merge_source": "python"})
+        meta = app.json.loads(audit["metadata_json"])
+        self.assertEqual({k: meta[k] for k in ("resolver", "merge_source")},
+                         {"resolver": "entity_resolver", "merge_source": "python"})
+        self.assertEqual(set(meta), {"resolver", "merge_source", "verified", "reversal"})
+        self.assertEqual(meta["reversal"]["removed_row"]["id"], 2)
 
     def test_company_events_with_the_same_id_are_not_repointed(self):
         self.merge([m(3, 4, confidence=0.97, source="lilith")])
@@ -279,17 +313,17 @@ class AtomicityAndRecovery(Base):
         before = dump(self.db)
         real, calls = app._resolver_apply_merge, []
 
-        def flaky(conn, merge):
+        def flaky(conn, merge, guard=None):
             calls.append(merge)
             if len(calls) == 2:
                 raise sqlite3.OperationalError("TEST_ONLY disk I/O error")
-            return real(conn, merge)
+            return real(conn, merge, guard)
 
         with mock.patch.object(app, "_resolver_apply_merge", flaky):
-            self.assertEqual(self.code(lambda: self.merge([m(1, 2), m(3, 4, confidence=0.97)])),
+            self.assertEqual(self.code(lambda: self.merge([m(1, 2), m(3, 4, confidence=0.97, source="lilith")])),
                              (503, "CAREER_RESOLVER_STORE_UNAVAILABLE"))
         self.assertEqual(dump(self.db), before)
-        self.merge([m(1, 2), m(3, 4, confidence=0.97)])  # the retry applies the whole pass
+        self.merge([m(1, 2), m(3, 4, confidence=0.97, source="lilith")])  # the retry applies the whole pass
         self.assertEqual(len(dump(self.db)["os_audit_log"]), 2)
 
     def test_locked_store_is_unavailable_and_unchanged(self):
@@ -345,6 +379,7 @@ class Concurrency(Base):
             self.setUp_fresh()
             barrier = threading.Barrier(2)
             errors = []
+            bound = with_revisions([m(3, 4, confidence=0.97, source="lilith")])
 
             def ingest():
                 barrier.wait()
@@ -357,7 +392,10 @@ class Concurrency(Base):
             def resolve():
                 barrier.wait()
                 try:
-                    self.merge([m(3, 4, confidence=0.97, source="lilith")])
+                    app.career_resolver_merge({"merges": bound}, x_lilith_os_career_resolver=TOKEN)
+                except HTTPException as exc:
+                    if not (exc.status_code == 409 and "changed since the snapshot" in exc.detail):
+                        errors.append(exc)  # pragma: no cover
                 except Exception as exc:  # pragma: no cover
                     errors.append(exc)
 
@@ -415,7 +453,7 @@ class ResolverThroughTheApi(Base):
             expected = self.run_original(reference, apply=True)
             got = self.run_api(apply=True)
             self.assertEqual(got, expected)
-            self.assertEqual(dump(self.db), dump(reference))
+            self.assertEqual(original_view(dump(self.db)), dump(reference))
         first = self.run_original(new_db_seeded(self), apply=True)
         self.assertEqual(first[-1], "ENTITY RESOLVER OK ambiguous=4 proposals=3 python=1 lilith=2 model_calls=2 "
                                     "applied=2 mode=APPLY")
@@ -443,7 +481,6 @@ class ResolverThroughTheApi(Base):
         self.assertEqual(len(dump(self.db)["os_audit_log"]), 2)
 
     def test_credential_comes_from_the_credential_directory_or_dev_variable(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "career_resolver_token").write_text(TOKEN + "\n", encoding="utf-8")
             self.assertEqual(client_mod.load_token({career_intake_client.CRED_DIR_VAR: d}), TOKEN)
@@ -452,11 +489,234 @@ class ResolverThroughTheApi(Base):
             client_mod.load_token({})
 
 
+def original_view(d):
+    """The tables as the preserved resolver writes them: its own metadata keys only (the API adds the recomputed
+    evidence and the reversal record to the same audit row)."""
+    for row in d["os_audit_log"]:
+        if row["action"] == "entity_merge":
+            meta = json.loads(row["metadata_json"])
+            row["metadata_json"] = json.dumps({k: meta[k] for k in ("resolver", "merge_source")}, ensure_ascii=False)
+    return d
+
+
+def raw(path, table):
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
 def new_db_seeded(test):
     path = new_db()
     test.addCleanup(lambda: path.exists() and path.unlink())
     seed(path)
     return path
+
+
+class TrustBoundary(Base):
+    """The API decides; the caller's claim never authorizes a merge."""
+
+    def refused(self, merges):
+        before = dump(self.db)
+        status, detail = self.code(lambda: self.merge(merges))
+        self.assertEqual(dump(self.db), before)
+        return status, detail
+
+    def test_unrelated_applications_cannot_be_merged_whatever_confidence_is_claimed(self):
+        for source in ("python", "lilith"):
+            status, detail = self.refused([m(6, 7, confidence=1.0, source=source)])  # score 0
+            self.assertEqual(status, 403)
+            self.assertIn("recomputed evidence too weak", detail)
+
+    def test_two_unambiguous_records_are_refused(self):
+        status, detail = self.refused([m(1, 3, confidence=1.0)])
+        self.assertEqual(status, 403)
+        self.assertIn("neither record is ambiguous", detail)
+
+    def test_python_merges_need_the_strong_deterministic_score(self):
+        self.assertEqual(self.refused([m(3, 4, confidence=0.99, source="python")])[0], 403)  # score 7 < 8
+        self.assertEqual(self.merge([m(3, 4, confidence=0.97, source="lilith")])["applied"], 1)
+
+    def test_the_keeper_rule_is_enforced(self):
+        status, detail = self.refused([m(2, 1)])
+        self.assertEqual(status, 403)
+        self.assertIn("keeper rule", detail)
+
+    def test_a_merge_is_bound_to_the_revisions_it_was_decided_on(self):
+        bound = with_revisions([m(3, 4, confidence=0.97, source="lilith")])
+        app.career_intake({"items": [item("m-late", company="Synthetic Org B", role="position")]},
+                          x_lilith_os_career_intake=INTAKE_TOKEN)   # app 4 gains an activity after the snapshot
+        before = dump(self.db)
+        status, detail = self.code(lambda: app.career_resolver_merge({"merges": bound},
+                                                                     x_lilith_os_career_resolver=TOKEN))
+        self.assertEqual((status, "changed since the snapshot" in detail), (409, True))
+        self.assertEqual(dump(self.db), before)
+        bad = [{**bound[0], "keep_revision": "f" * 64}]
+        self.assertEqual(self.code(lambda: app.career_resolver_merge({"merges": bad},
+                                                                     x_lilith_os_career_resolver=TOKEN))[0], 409)
+        missing = [{k: v for k, v in bound[0].items() if k != "remove_revision"}]
+        self.assertEqual(self.code(lambda: app.career_resolver_merge({"merges": missing},
+                                                                     x_lilith_os_career_resolver=TOKEN))[0], 400)
+
+    def ledger(self, entries, key=b"k" * 40):
+        d = tempfile.mkdtemp(prefix="erasure-")
+        self.addCleanup(lambda: [os.remove(os.path.join(d, f)) for f in os.listdir(d)] and os.rmdir(d))
+        kp, lp = os.path.join(d, "key"), os.path.join(d, "ledger.jsonl")
+        Path(kp).write_bytes(key)
+        Path(lp).write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        os.environ.update(LILITH_WORLD_ERASURE_LEDGER=lp, LILITH_WORLD_ERASURE_KEY=kp)
+        return key
+
+    @staticmethod
+    def tomb(key, app_id):
+        return hmac.new(key, f"career.application|{app_id}".encode(), hashlib.sha256).hexdigest()
+
+    def test_forget_tombstoned_applications_cannot_be_merged(self):
+        key = b"k" * 40
+        self.ledger([{"erasure_id": "e1", "state": "COMPLETE", "through_event_id": 0,
+                      "tombstones": [self.tomb(key, 4)]}], key)
+        status, detail = self.refused([m(3, 4, confidence=0.97, source="lilith")])
+        self.assertEqual(status, 403)
+        self.assertIn("erased by FORGET", detail)
+
+    def test_an_unreadable_or_in_progress_erasure_ledger_refuses_every_merge(self):
+        self.ledger([{"erasure_id": "e2", "state": "PENDING", "through_event_id": 0, "tombstones": []}])
+        self.assertEqual(self.refused([m(1, 2)]), (503, "CAREER_RESOLVER_ERASURE_LEDGER_UNREADABLE"))
+        os.environ["LILITH_WORLD_ERASURE_KEY"] = os.path.join(tempfile.gettempdir(), "no-such-key-TEST_ONLY")
+        self.assertEqual(self.refused([m(1, 2)]), (503, "CAREER_RESOLVER_ERASURE_LEDGER_UNREADABLE"))
+
+    def test_owner_asserted_or_verified_applications_cannot_be_merged(self):
+        for state in ("USER_ASSERTED", "VERIFIED"):
+            conn = sqlite3.connect(self.db)
+            conn.execute("CREATE TABLE IF NOT EXISTS world_belief (key TEXT PRIMARY KEY, entity_type TEXT,"
+                         " entity_id TEXT, epistemic_state TEXT)")
+            conn.execute("DELETE FROM world_belief")
+            conn.execute("INSERT INTO world_belief VALUES ('b1', 'career.application', '4', ?)", (state,))
+            conn.commit()
+            conn.close()
+            status, detail = self.refused([m(3, 4, confidence=0.97, source="lilith")])
+            self.assertEqual(status, 403)
+            self.assertIn("owner-asserted or verified", detail)
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE world_belief SET epistemic_state = 'OBSERVED'")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.merge([m(3, 4, confidence=0.97, source="lilith")])["applied"], 1)
+
+    def test_the_recorded_evidence_is_the_apis_not_the_callers(self):
+        self.merge([m(1, 2, confidence=0.99)])
+        meta = json.loads(dump(self.db)["os_audit_log"][0]["metadata_json"])
+        self.assertGreaterEqual(meta["verified"]["score"], 8)
+        self.assertIn("same_thread", meta["verified"]["reasons"])
+        self.assertEqual(meta["verified"]["claimed_confidence"], 0.99)
+
+    def test_merges_never_rewrite_company_role_or_evidence(self):
+        before = {r["id"]: r for r in dump(self.db)["job_applications"]}
+        acts_before = {a["source_message_id"]: a for a in dump(self.db)["career_activities"]}
+        self.merge([m(1, 2), m(3, 4, confidence=0.97, source="lilith")])
+        after = {r["id"]: r for r in dump(self.db)["job_applications"]}
+        for keep in (1, 3):
+            for col in ("company_id", "role_title", "recruiter_id", "source", "source_account", "status"):
+                self.assertEqual(after[keep][col], before[keep][col], col)
+        acts_after = {a["source_message_id"]: a for a in dump(self.db)["career_activities"]}
+        self.assertEqual(set(acts_after), set(acts_before))   # every activity (source evidence) kept
+        for mid, a in acts_after.items():
+            self.assertEqual({k: v for k, v in a.items() if k != "application_id"},
+                             {k: v for k, v in acts_before[mid].items() if k != "application_id"})
+
+    def test_the_apis_evidence_equals_the_preserved_resolvers(self):
+        original = load_original()
+        conn = sqlite3.connect(self.db)
+        conn.row_factory = sqlite3.Row
+        apps = original.load_apps(conn)
+        acts = {a["id"]: original.load_activities(conn, a["id"]) for a in apps}
+        conn.close()
+        rng = random.Random(7)
+        roles = ["TEST_ONLY Cloud Engineer", "Cloud DevOps Engineer", "Azure DevOps Analyst", "DevOps", "position",
+                 "Senior Security Engineer", "Security Analyst", "Site Reliability Engineer", "SRE", None, "",
+                 "Unknown Role", "Data Developer", "Cloud Architect", "jr cloud engineer"]
+        companies = [None, "", "Unknown", "Synthetic Org A"]
+        stages = list(app._RESOLVER_STAGE_ORDER) + ["unknown_stage", None]
+        variants = list(apps)
+        for i in range(300):
+            base = dict(rng.choice(apps))
+            base.update(id=100 + i, role_title=rng.choice(roles), company=rng.choice(companies),
+                        stage=rng.choice(stages), company_id=rng.choice([None, 1, 2]),
+                        recruiter_email=rng.choice([None, "ra@a.example.test", "RA@a.example.test ", "x@x.test"]))
+            acts[base["id"]] = rng.choice(list(acts.values()))
+            variants.append(base)
+        for _ in range(3000):
+            a, b = rng.sample(variants, 2)
+            aa, bb = acts[a["id"]], acts[b["id"]]
+            self.assertEqual(app._resolver_score(a, aa, b, bb), original.deterministic_score(a, aa, b, bb))
+            self.assertEqual(app._resolver_keeper(a, aa, b, bb), original.choose_keeper(a, aa, b, bb))
+            self.assertEqual(app._resolver_ambiguous(a), original.is_ambiguous(a))
+            self.assertEqual(app._resolver_role_compatible(a["role_title"], b["role_title"]),
+                             original.role_compatible(a["role_title"], b["role_title"]))
+
+
+class Reversal(Base):
+    """The advertised reversibility is real: a merge can be undone exactly, and never resurrects erased data."""
+
+    def reverse(self, audit_id):
+        conn = app._career_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                out = app._resolver_reverse_merge(conn, audit_id, app._world_erasure_guard())
+                conn.execute("COMMIT")
+                return out
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def audit_ids(self):
+        return [r["id"] for r in dump(self.db)["os_audit_log"] if r["action"] == "entity_merge"]
+
+    def test_reversal_restores_every_row_exactly(self):
+        tables = ("job_applications", "career_activities", "career_events", "companies", "people")
+        before = {t: raw(self.db, t) for t in tables}
+        self.merge([m(1, 2), m(3, 4, confidence=0.97, source="lilith")])
+        self.assertNotEqual(raw(self.db, "job_applications"), before["job_applications"])
+        for audit_id in reversed(self.audit_ids()):
+            self.reverse(audit_id)
+        for t in tables:
+            self.assertEqual(raw(self.db, t), before[t], t)   # including timestamps and the removed rows' ids
+        actions = [r["action"] for r in dump(self.db)["os_audit_log"]]
+        self.assertEqual(actions, ["entity_merge", "entity_merge", "entity_merge_reversed", "entity_merge_reversed"])
+
+    def test_a_reversal_happens_once_and_refuses_after_later_changes(self):
+        self.merge([m(1, 2)])
+        [audit_id] = self.audit_ids()
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE career_activities SET application_id = 5 WHERE source_message_id = 'm2'")  # moved on
+        conn.commit()
+        conn.close()
+        after = dump(self.db)
+        with self.assertRaises(app._ResolverConflict):
+            self.reverse(audit_id)
+        self.assertEqual(dump(self.db), after)
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE career_activities SET application_id = 1 WHERE source_message_id = 'm2'")
+        conn.commit()
+        conn.close()
+        self.reverse(audit_id)
+        with self.assertRaises(app._ResolverConflict):
+            self.reverse(audit_id)
+
+    def test_a_reversal_never_restores_an_application_erased_by_forget(self):
+        self.merge([m(3, 4, confidence=0.97, source="lilith")])
+        [audit_id] = self.audit_ids()
+        key = TrustBoundary.ledger(self, [{"erasure_id": "e3", "state": "COMPLETE", "through_event_id": 0,
+                                            "tombstones": [TrustBoundary.tomb(b"k" * 40, 4)]}])
+        self.assertEqual(key, b"k" * 40)
+        after = dump(self.db)
+        with self.assertRaises(app._ResolverRefused):
+            self.reverse(audit_id)
+        self.assertEqual(dump(self.db), after)
 
 
 class NoDirectDatabaseAccess(unittest.TestCase):
