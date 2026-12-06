@@ -50,6 +50,37 @@ the stage changed. No subject, snippet, address, recruiter or mailbox is returne
 
 `POST /career/intake/notified` stays until the watcher stops sending (A4-c1b), so both paths mark the same flags.
 
+## A4-c1b: the sender
+
+| File | Role |
+|---|---|
+| `career_notify_client.py` | standard-library client; holds only the career-notify credential |
+| `career_notify_sender.py` | reads pending notifications, sends the same Discord text, marks each one sent |
+| `career_watcher_api.py` | no longer sends Discord messages or imports `discord_notifier`; holds no Discord credential |
+
+- **Credential.** The sender reads `$CREDENTIALS_DIRECTORY/career_notify_token` (systemd `LoadCredential=`) or, for
+  development, `LILITH_CAREER_NOTIFY_TOKEN`. It is never printed.
+- **Identity.** The sender runs as the identity that already holds the Discord credential, `lilith`, as a productivity
+  timer. It holds no career-intake, career-resolver, Google or database access; its tests check its imports.
+- **Same text.** `format_message` is tested equal to the historical `career_watcher.notify_stage_changes` message.
+- **Delivery.**
+  - Each notification is marked sent right after Discord accepts it. A notification is sent at most once, except
+    when marking fails just after a successful send; it is then sent once more on the next run.
+  - A Discord failure leaves the notification pending, and the next run retries it within the 48-hour window. The old
+    watcher never retried.
+  - A refused or unreachable API stops the run (exit 2) with nothing marked.
+  - A run delivers at most 250 notifications (5 pages of 50).
+
+### Deploy order (later, approved steps; nothing here installs anything)
+
+1. The Core API with the notify routes and `LILITH_OS_CAREER_NOTIFY_TOKEN` (the A4 credential issuance step).
+2. The sender and its timer, with the notify credential.
+3. Then the watcher without Discord.
+
+Installing the watcher before the sender only delays messages: rows stay pending and are delivered once the sender
+runs, if it runs within 48 hours. The old direct-database watcher on production is unaffected by all of this until
+A4 replaces it.
+
 ## Tests
 
 `services/core-api/tests/test_career_notify.py` (synthetic) covers:
@@ -57,5 +88,9 @@ the stage changed. No subject, snippet, address, recruiter or mailbox is returne
 - the closed projection, the window, skipped and erased applications;
 - read-only behaviour;
 - exact-id marking, replay and the locked store.
+
+`services/core-api/tests/test_career_notify_sender.py` (synthetic) runs the intake, the notify routes and the sender
+end to end, with Discord faked. It also checks the message text against the historical watcher and that the watcher
+no longer sends.
 
 The Phase A credential matrix gains the notify route once A2b (#466) is merged.
