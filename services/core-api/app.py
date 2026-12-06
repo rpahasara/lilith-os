@@ -4143,3 +4143,195 @@ def career_intake_notified(payload: dict = _Body(default=None), x_lilith_os_care
 # ============================================================================
 # END CAREER INTAKE
 # ============================================================================
+
+# ============================================================================
+# CAREER RESOLVER (Phase A2b): the entity resolver's only route into lilith.db
+# ============================================================================
+#
+# entity_resolver.py used to open lilith.db itself, read every application, and (with --apply) merge duplicate
+# applications in one transaction per pass. Its decision logic (deterministic score, model check, keeper choice) is
+# unchanged and stays in the resolver. Only reading and merging move here:
+#   * one narrowly scoped credential, LILITH_OS_CAREER_RESOLVER_TOKEN, in header x-lilith-os-career-resolver; it is
+#     not the career-intake credential, not the general write token, and loopback trust does NOT apply;
+#   * the snapshot is a closed projection of the columns the resolver reads, over a read-only connection;
+#   * a merge batch (one resolver pass) is one BEGIN IMMEDIATE transaction: all of it commits or none of it does;
+#   * each merge does exactly what merge_apps() did, and its entity_merge audit row is written in the same
+#     transaction; the audit "before" summary is built here, from the rows being merged;
+#   * only auto-apply merges (confidence >= 0.95, as the resolver required) are accepted; review-level proposals
+#     never reach this route;
+#   * a replayed merge whose audit row already exists is reported as already_applied and not repeated; a merge whose
+#     records are gone is a conflict, and the whole batch is refused (409) so the next pass re-reads.
+# Unset or short token: the routes refuse (503) and touch nothing.
+
+CAREER_RESOLVER_HEADER = "x-lilith-os-career-resolver"
+# entity_resolver.STAGE_ORDER (it differs from the intake order: terminal stages are 99, unknown stages 0).
+_RESOLVER_STAGE_ORDER = {"discovered": 0, "applied": 1, "recruiter_contact": 2, "screening": 3, "assessment": 4,
+                         "interview": 5, "final_interview": 6, "offer": 7, "rejected": 99, "withdrawn": 99, "closed": 99}
+RESOLVER_AUTO_APPLY_CONFIDENCE = 0.95
+_RESOLVER_MAX_MERGES = 50
+_RESOLVER_MAX_APPLICATIONS = 2000
+_RESOLVER_APPLICATION_FIELDS = ("id", "role_title", "stage", "company_id", "company", "source_account",
+                                "recruiter_id", "recruiter_email", "recruiter_name")
+_RESOLVER_ACTIVITY_FIELDS = ("id", "activity_type", "title", "source_message_id", "source_thread_id", "confidence")
+
+
+def _require_career_resolver_auth(credential) -> None:
+    expected = _os.getenv("LILITH_OS_CAREER_RESOLVER_TOKEN", "")
+    if len(expected) < 32:
+        raise HTTPException(status_code=503, detail="CAREER_RESOLVER_UNCONFIGURED")
+    if not isinstance(credential, str) or not _hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="CAREER_RESOLVER_NOT_AUTHENTICATED")
+
+
+def _resolver_applications(conn) -> list:
+    """entity_resolver.load_apps, column for column."""
+    rows = conn.execute(
+        "SELECT ja.id, ja.role_title, ja.stage, ja.company_id, c.name AS company, ja.source_account, ja.recruiter_id,"
+        " p.email AS recruiter_email, p.name AS recruiter_name FROM job_applications ja"
+        " LEFT JOIN companies c ON c.id = ja.company_id LEFT JOIN people p ON p.id = ja.recruiter_id"
+        " ORDER BY ja.id").fetchall()
+    return [dict(zip(_RESOLVER_APPLICATION_FIELDS, r)) for r in rows]
+
+
+def _resolver_activities(conn, app_id) -> list:
+    """entity_resolver.load_activities, column for column."""
+    rows = conn.execute(
+        "SELECT id, activity_type, title, source_message_id, source_thread_id, confidence FROM career_activities"
+        " WHERE application_id = ? ORDER BY occurred_at ASC, id ASC", (app_id,)).fetchall()
+    return [dict(zip(_RESOLVER_ACTIVITY_FIELDS, r)) for r in rows]
+
+
+def _resolver_safe_summary(app_row, activities) -> dict:
+    """entity_resolver.safe_summary, so the audit "before" payload is unchanged."""
+    return {
+        "id": app_row["id"], "company": app_row.get("company"), "role": app_row.get("role_title"),
+        "stage": app_row.get("stage"), "inbox": app_row.get("source_account"),
+        "recruiter_email": app_row.get("recruiter_email"), "recruiter_name": app_row.get("recruiter_name"),
+        "threads": sorted({a["source_thread_id"] for a in activities if a.get("source_thread_id")}),
+        "subjects": [a["title"] for a in activities[:5] if a.get("title")],
+    }
+
+
+def _resolver_merge_item(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="each merge must be an object")
+    keep, remove = raw.get("keep_id"), raw.get("remove_id")
+    for name, value in (("keep_id", keep), ("remove_id", remove)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise HTTPException(status_code=400, detail=f"{name} must be a positive integer")
+    if keep == remove:
+        raise HTTPException(status_code=400, detail="keep_id and remove_id must differ")
+    if raw.get("source") not in ("python", "lilith"):
+        raise HTTPException(status_code=400, detail="source must be python or lilith")
+    conf = raw.get("confidence")
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0.0 <= float(conf) <= 1.0:
+        raise HTTPException(status_code=400, detail="confidence must be a number from 0 to 1")
+    if float(conf) < RESOLVER_AUTO_APPLY_CONFIDENCE:
+        raise HTTPException(status_code=400, detail="only auto-apply merges (confidence >= 0.95) are accepted")
+    reason = raw.get("reason")
+    if not isinstance(reason, str) or len(reason) > 300:
+        raise HTTPException(status_code=400, detail="reason must be a string of at most 300 characters")
+    return {"keep_id": keep, "remove_id": remove, "source": raw["source"], "confidence": float(conf), "reason": reason}
+
+
+def _resolver_merge_record(keep_id, remove_id) -> str:
+    return json.dumps({"kept_application_id": keep_id, "removed_application_id": remove_id}, ensure_ascii=False)
+
+
+class _ResolverConflict(Exception):
+    pass
+
+
+def _resolver_apply_merge(conn, merge) -> str:
+    """entity_resolver.merge_apps plus its entity_merge audit row, statement for statement."""
+    keep_id, remove_id = merge["keep_id"], merge["remove_id"]
+    present = {r[0] for r in conn.execute("SELECT id FROM job_applications WHERE id IN (?, ?)", (keep_id, remove_id))}
+    if present == {keep_id}:
+        done = conn.execute(
+            "SELECT 1 FROM os_audit_log WHERE app = 'career' AND action = 'entity_merge'"
+            " AND entity_type = 'job_application' AND entity_id = ? AND after_json = ? LIMIT 1",
+            (str(keep_id), _resolver_merge_record(keep_id, remove_id))).fetchone()
+        if done:
+            return "already_applied"
+    if present != {keep_id, remove_id}:
+        raise _ResolverConflict(f"merge {remove_id} -> {keep_id}: application missing")
+    by_id = {a["id"]: a for a in _resolver_applications(conn) if a["id"] in (keep_id, remove_id)}
+    before_payload = json.dumps({
+        "keep_id": keep_id, "remove_id": remove_id,
+        "keep": _resolver_safe_summary(by_id[keep_id], _resolver_activities(conn, keep_id)),
+        "remove": _resolver_safe_summary(by_id[remove_id], _resolver_activities(conn, remove_id)),
+    }, ensure_ascii=False)
+    stages = [r[0] for r in conn.execute("SELECT stage FROM job_applications WHERE id IN (?, ?)", (keep_id, remove_id))]
+    best_stage = max(stages, key=lambda x: _RESOLVER_STAGE_ORDER.get(x, 0))
+    conn.execute("UPDATE career_activities SET application_id = ? WHERE application_id = ?", (keep_id, remove_id))
+    conn.execute("UPDATE career_events SET entity_id = ? WHERE entity_type = 'job_application' AND entity_id = ?",
+                 (keep_id, remove_id))
+    conn.execute("UPDATE job_applications SET stage = ?, last_activity = CURRENT_TIMESTAMP WHERE id = ?",
+                 (best_stage, keep_id))
+    conn.execute("DELETE FROM job_applications WHERE id = ?", (remove_id,))
+    conn.execute(
+        "INSERT INTO os_audit_log(app, action, entity_type, entity_id, actor, confidence, reason, before_json, after_json,"
+        " reversible, metadata_json) VALUES ('career', 'entity_merge', 'job_application', ?, ?, ?, ?, ?, ?, 1, ?)",
+        (str(keep_id), merge["source"], merge["confidence"], merge["reason"], before_payload,
+         _resolver_merge_record(keep_id, remove_id),
+         json.dumps({"resolver": "entity_resolver", "merge_source": merge["source"]}, ensure_ascii=False)))
+    return "applied"
+
+
+@app.post("/career/resolver/snapshot")
+def career_resolver_snapshot(payload: dict = _Body(default=None),
+                             x_lilith_os_career_resolver: str = _Header(default=None)):
+    """Every application with the activities the resolver compares, as a closed projection. Read-only."""
+    _require_career_resolver_auth(x_lilith_os_career_resolver)
+    if not DB.exists():
+        raise HTTPException(status_code=503, detail="CAREER_RESOLVER_STORE_UNAVAILABLE")
+    try:
+        conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            apps = _resolver_applications(conn)
+            if len(apps) > _RESOLVER_MAX_APPLICATIONS:
+                raise HTTPException(status_code=400, detail="SOURCE_TOO_LARGE")
+            return {"applications": apps,
+                    "activities": {str(a["id"]): _resolver_activities(conn, a["id"]) for a in apps}}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="CAREER_RESOLVER_STORE_UNAVAILABLE")
+
+
+@app.post("/career/resolver/merge")
+def career_resolver_merge(payload: dict = _Body(default=None),
+                          x_lilith_os_career_resolver: str = _Header(default=None)):
+    """Apply one resolver pass's auto-apply merges in one transaction."""
+    _require_career_resolver_auth(x_lilith_os_career_resolver)
+    raw = payload.get("merges") if isinstance(payload, dict) else None
+    if not (isinstance(raw, list) and 0 < len(raw) <= _RESOLVER_MAX_MERGES):
+        raise HTTPException(status_code=400, detail=f"merges must list 1..{_RESOLVER_MAX_MERGES} merges")
+    merges = [_resolver_merge_item(r) for r in raw]  # validate everything before touching the database
+    used = [i for m in merges for i in (m["keep_id"], m["remove_id"])]
+    if len(used) != len(set(used)):
+        raise HTTPException(status_code=400, detail="an application may take part in only one merge per pass")
+    conn = _career_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            results = [{"keep_id": m["keep_id"], "remove_id": m["remove_id"], "status": _resolver_apply_merge(conn, m)}
+                       for m in merges]
+            conn.execute("COMMIT")
+        except _ResolverConflict as exc:
+            conn.execute("ROLLBACK")
+            raise HTTPException(status_code=409, detail=f"CAREER_RESOLVER_CONFLICT: {exc}")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="CAREER_RESOLVER_STORE_UNAVAILABLE")
+    finally:
+        conn.close()
+    return {"results": results, "applied": sum(r["status"] == "applied" for r in results),
+            "already_applied": sum(r["status"] == "already_applied" for r in results)}
+
+# ============================================================================
+# END CAREER RESOLVER
+# ============================================================================

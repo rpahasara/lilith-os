@@ -1,4 +1,4 @@
-# Career intake through the Core API (Phase A2)
+# Career intake and entity resolution through the Core API (Phase A2, A2b)
 
 The career watcher used to open the career database itself (`career_extractor_v2.py` wrote the CRM tables;
 `career_watcher.py` wrote the stage-change audit rows and marked notifications). These scripts make the same writes
@@ -14,7 +14,10 @@ provisioning its credential, are separate, approved steps.
 | `services/core-api/app.py` (CAREER INTAKE section) | `POST /career/intake`, `POST /career/intake/seen`, `POST /career/intake/notified` |
 | `career_intake_client.py` | standard-library client; batches, field clipping, credential loading |
 | `career_ingest_api.py` | replaces `career_extractor_v2.main()`. It imports the installed extractor for the Gmail fetch, counterparty and classification, unchanged, and replaces only the storage step |
-| `career_watcher_api.py` | replaces `career_watcher.py`. It sends the same Discord text, then marks the exact audit rows as notified |
+| `career_watcher_api.py` | replaces `career_watcher.py`. It sends the same Discord text, then marks the exact audit rows as notified, and runs `entity_resolver_api.py` instead of `entity_resolver.py` |
+| `services/core-api/app.py` (CAREER RESOLVER section, A2b) | `POST /career/resolver/snapshot`, `POST /career/resolver/merge` |
+| `career_resolver_client.py` (A2b) | standard-library client for the resolver routes; its own credential |
+| `entity_resolver_api.py` (A2b) | replaces `entity_resolver.main()`. It imports the installed resolver for its decision code, unchanged, and replaces only reading and merging |
 
 The historical source these replace is preserved, unchanged, under
 `integrations/hermes/history/prod/hermes-home/lilith-os/apps/career/`.
@@ -66,13 +69,42 @@ every table.
   accepted. After a failure the next run re-reads the same window, and the API ignores what it already has.
 - **Notified by audit id.** Notifications are marked by audit id, not by "the latest row for this application".
 
-## Not yet moved
+## Entity resolver (A2b)
 
-`entity_resolver.py --apply` (merges duplicate companies and applications) still opens the database directly, and the
-watcher still runs it after new career mail, as before. It is the remaining direct career writer. It moves to an API
-route in a follow-up (A2b) before the database changes owner (A4).
+`entity_resolver.py --apply` merges duplicate job applications. It was the last direct career writer. It now reads and
+merges through two more routes, with a credential of its own.
 
-The one-off repair tools in the historical directory are not scheduled and are out of scope.
+### Credential
+
+- `x-lilith-os-career-resolver`, matching `LILITH_OS_CAREER_RESOLVER_TOKEN` on the API (at least 32 characters).
+- It is not the career-intake credential. Neither opens the other's routes. The general write token, loopback trust
+  and the open write mode do not open them either. Unset or short: 503, nothing touched.
+- The resolver reads it from `$CREDENTIALS_DIRECTORY/career_resolver_token`, or `LILITH_CAREER_RESOLVER_TOKEN` for
+  development.
+- It can read the resolver's snapshot and apply auto-apply merges. It cannot record messages or touch other tables.
+
+### Semantics
+
+- **Decisions are unchanged.** `entity_resolver_api.py` imports the installed resolver and uses its ambiguity test,
+  deterministic score, model check, thresholds and keeper choice. It prints the same `PROPOSE`, `REVIEW` and
+  `ENTITY RESOLVER OK` lines.
+- **The snapshot** is the closed projection that `load_apps` and `load_activities` read (no message bodies or
+  payloads), over a read-only connection.
+- **One transaction per pass.** The pass's auto-apply merges go to `POST /career/resolver/merge` as one batch, in one
+  `BEGIN IMMEDIATE` transaction, as the old pass was. Each merge repoints activities and application events, keeps the
+  furthest stage, removes the duplicate application row and writes the `entity_merge` audit row (`reversible=1`, the
+  same before/after payloads) in the same transaction. Removing the duplicate row is the resolver's existing
+  behaviour, unchanged here. It is not a deletion mechanism: the route only merges two existing applications.
+- **Only auto-apply merges.** The route refuses merges below confidence 0.95. Review-level proposals are printed and
+  never applied, as before.
+- **Retry.** A replayed merge whose audit row exists is reported as `already_applied` and not repeated. A merge whose
+  records are gone is a conflict (409) and the whole pass is refused. If the API refuses or is unreachable, nothing
+  from the pass is applied, the script exits non-zero, and the next pass decides again from a fresh snapshot.
+- **Ingestion during a merge** cannot leave an activity on a removed application: both run under `BEGIN IMMEDIATE`,
+  and the merge repoints whatever activities exist when it commits.
+
+With A2b, the watcher, ingestion and resolver open no database. The one-off repair tools in the historical directory
+are not scheduled and are out of scope.
 
 ## Tests
 
@@ -80,5 +112,9 @@ The one-off repair tools in the historical directory are not scheduled and are o
   concurrency, rollback and parity.
 - `services/core-api/tests/test_career_intake_client.py` runs the client, ingestion and watcher end to end against
   the handlers.
+- `services/core-api/tests/test_career_resolver.py` covers the resolver credential, the snapshot, validation, merge
+  semantics, atomicity, replay, concurrency (identical passes, and ingestion racing a merge), failure recovery, and
+  parity: the preserved `entity_resolver.py` and the API resolver run on identical databases over two passes and must
+  print the same lines and leave identical tables.
 
 Both use synthetic data only.
