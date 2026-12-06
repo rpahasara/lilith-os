@@ -1591,10 +1591,130 @@ def _read_auth_decision(path, credential, trust_local=True):
 async def _owner_read_gate(request, call_next):
     _request_peer.set(request.client.host if request.client else None)
     if request.method in ("GET", "HEAD"):
-        blocked = _read_auth_decision(request.url.path, request.headers.get("x-lilith-os-read"))
+        if request.url.path in _LEARNING_READS:   # scoped: only the learning-read credential, never the general gate
+            blocked = _learning_read_decision(request.headers.get(LEARNING_READ_HEADER))
+        else:
+            blocked = _read_auth_decision(request.url.path, request.headers.get("x-lilith-os-read"))
         if blocked:
             return _JSONResponse(status_code=blocked[0], content={"detail": blocked[1]})
     return await call_next(request)
+
+
+# ============================================================================
+# LEARNING READS (Phase A3): background learning consumers read through the API
+# ============================================================================
+#
+# The career learning worker and the commitment-outcome reading used to open lilith.db themselves. These two GET
+# routes give them exactly the projections they read, behind their own credential:
+#   * LILITH_OS_LEARNING_READ_TOKEN in header x-lilith-os-learning-read opens these two routes and nothing else;
+#     the general read token, loopback trust and the open read mode do not open them;
+#   * read-only connections (mode=ro, query_only); nothing is created or written;
+#   * closed projections: career_events without confidence or payload, commitment goals without titles.
+# Unset or short token: the routes refuse (503).
+
+_LEARNING_READS = frozenset({"/learning/career-events", "/learning/commitments"})
+LEARNING_READ_HEADER = "x-lilith-os-learning-read"
+LEARNING_MAX_BATCH = 25                     # learning.MAX_BATCH_RECORDS
+LEARNING_SOURCE_SCHEMA_VERSION = 1
+# career_events as source version 1, including the columns this projection deliberately leaves out (learning.py).
+LEARNING_CAREER_EVENTS_COLUMNS = (
+    ("id", "INTEGER", 0, 1), ("event_type", "TEXT", 1, 0), ("entity_type", "TEXT", 1, 0),
+    ("entity_id", "INTEGER", 0, 0), ("source", "TEXT", 0, 0), ("confidence", "REAL", 1, 0),
+    ("payload_json", "TEXT", 0, 0), ("created_at", "TEXT", 1, 0), ("processed", "INTEGER", 1, 0),
+)
+LEARNING_COMMITMENT_TYPES = ("commitment.once", "commitment.routine")
+
+
+def _learning_read_decision(credential):
+    """None to allow, or (status, detail). Pure, so it is tested without an HTTP client."""
+    expected = _os.getenv("LILITH_OS_LEARNING_READ_TOKEN", "")
+    if len(expected) < 32:
+        return 503, "LEARNING_READ_UNCONFIGURED"
+    if not isinstance(credential, str) or not _hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8")):
+        return 401, "LEARNING_READ_NOT_AUTHENTICATED"
+    return None
+
+
+def _require_learning_read(credential) -> None:
+    blocked = _learning_read_decision(credential)
+    if blocked:
+        raise HTTPException(status_code=blocked[0], detail=blocked[1])
+
+
+def _learning_ro_conn():
+    path = Path(DB)
+    if not path.is_file():   # checked first, so mode=ro can never create the database
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    try:
+        conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only = ON")
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    return conn
+
+
+@app.get("/learning/career-events")
+def learning_career_events(after: int = 0, limit: int = 10, x_lilith_os_learning_read: str = _Header(default=None)):
+    """career_events after a cursor, as the closed six-field projection the learning worker reads."""
+    _require_learning_read(x_lilith_os_learning_read)
+    if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+        raise HTTPException(status_code=400, detail="INVALID_SOURCE_RECORD")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= LEARNING_MAX_BATCH:
+        raise HTTPException(status_code=400, detail="SOURCE_TOO_LARGE")
+    conn = _learning_ro_conn()
+    try:
+        schema = tuple((str(r[1]), str(r[2]).upper(), int(r[3]), int(r[5]))
+                       for r in conn.execute("PRAGMA table_info(career_events)").fetchall())
+        if schema != LEARNING_CAREER_EVENTS_COLUMNS:
+            raise HTTPException(status_code=409, detail="SOURCE_SCHEMA_MISMATCH")
+        rows = conn.execute("SELECT id, event_type, entity_type, entity_id, source, created_at FROM career_events"
+                            " WHERE id > ? ORDER BY id ASC LIMIT ?", (after, limit)).fetchall()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    finally:
+        conn.close()
+    keys = ("id", "event_type", "entity_type", "entity_id", "source", "created_at")
+    return {"sourceSchemaVersion": LEARNING_SOURCE_SCHEMA_VERSION, "rows": [dict(zip(keys, r)) for r in rows]}
+
+
+@app.get("/learning/commitments")
+def learning_commitments(x_lilith_os_learning_read: str = _Header(default=None)):
+    """Commitment goals and their state transitions, for the E-7 reading. No titles or descriptions."""
+    _require_learning_read(x_lilith_os_learning_read)
+    conn = _learning_ro_conn()
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"goal", "goal_trace"} <= tables:
+            return {"goals": [], "traces": {}}
+        goals = []
+        for goal_type in LEARNING_COMMITMENT_TYPES:   # the same 200-per-type window the reading used through /os/goals
+            goals += conn.execute("SELECT goal_id, type, lifecycle_state, created_at, target_json FROM goal"
+                                  " WHERE type = ? ORDER BY created_at DESC LIMIT 200", (goal_type,)).fetchall()
+        traces = {}
+        ids = [g[0] for g in goals]
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            for gid, state, reason in conn.execute(
+                    f"SELECT goal_id, new_state, reason FROM goal_trace WHERE goal_id IN ({','.join('?' * len(chunk))})"
+                    " ORDER BY id", chunk):
+                traces.setdefault(gid, []).append([state, reason])
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    finally:
+        conn.close()
+
+    def target(raw):
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            return None
+        return {"id": value.get("id")} if isinstance(value, dict) and value.get("id") else None
+    return {"goals": [{"goalId": g[0], "type": g[1], "lifecycleState": g[2], "createdAt": g[3], "target": target(g[4])}
+                      for g in goals], "traces": traces}
+
+# ============================================================================
+# END LEARNING READS
+# ============================================================================
 
 
 def _require_capture_auth(credential) -> None:
