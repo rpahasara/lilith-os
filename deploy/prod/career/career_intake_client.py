@@ -18,6 +18,7 @@ HEADER = "x-lilith-os-career-intake"
 DEFAULT_API = "http://127.0.0.1:8765"
 MAX_ITEMS = 200      # the server's per-batch limit; each batch is one transaction
 MAX_IDS = 500
+CRED_DIR_VAR = "CREDENTIALS_DIRECTORY"  # systemd LoadCredential= directory of the watcher unit
 
 # Field limits enforced by the server. Values are clipped here so that one oversized model output cannot make every
 # retry of a batch fail validation (a poison batch). The extractor already clipped snippets to 1200 characters.
@@ -30,7 +31,7 @@ class IntakeError(RuntimeError):
 
 
 def load_token(env=os.environ) -> str:
-    cred_dir = env.get("CREDENTIALS_DIRECTORY")
+    cred_dir = env.get(CRED_DIR_VAR)
     if cred_dir:
         path = Path(cred_dir) / "career_intake_token"
         if path.exists():

@@ -188,7 +188,7 @@ class Client(Base):
     def test_token_comes_from_the_credential_directory_first(self):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "career_intake_token").write_text("from-credential-dir\n", encoding="utf-8")
-            self.assertEqual(client_mod.load_token({"CREDENTIALS_DIRECTORY": d, "LILITH_CAREER_INTAKE_TOKEN": "env"}),
+            self.assertEqual(client_mod.load_token({client_mod.CRED_DIR_VAR: d, "LILITH_CAREER_INTAKE_TOKEN": "env"}),
                              "from-credential-dir")
         self.assertEqual(client_mod.load_token({"LILITH_CAREER_INTAKE_TOKEN": "env"}), "env")
         with self.assertRaises(client_mod.IntakeError):
