@@ -2,8 +2,8 @@
 """P-4 P4-5a: E-7 reading of LILITH's commitments (read-only; counts only; never prints titles or text).
 
 Sources (all existing):
-- the Goals store: `commitment.once` / `commitment.routine` goals (GET /os/goals) and their transitions
-  (goal_trace, read-only from the Core API database) - the commitment sync writes both (P4-4);
+- the Goals store: `commitment.once` / `commitment.routine` goals and their transitions, read through the Core API's
+  scoped learning read (GET /learning/commitments; no titles) - the commitment sync writes both (P4-4);
 - the sync state file: runs that belong to no tracked job (`unattributed_runs_24h`) and held commitments;
 - the router trace (decisions.log): the unbacked-promise shadow flags on turn-end records (P4-4b).
 
@@ -18,7 +18,8 @@ Delivery evidence on kept ones (from the sync's own reasons): no_error_recorded 
 E-7 rate = kept / (kept + failed + missed_open). E-7 pass bar: >= 0.9 and no duplicate goals per scheduler job.
 "Acknowledged" (a missed commitment owned in conversation) is not measured yet and is not counted as kept.
 
-    sudo -u lilith python3 commitment_outcomes.py --db ~/.hermes/lilith-os/data/lilith.db --home ~/.hermes [--days 30]
+    sudo -u lilith LILITH_OS_LEARNING_READ_TOKEN=... python3 commitment_outcomes.py --home ~/.hermes [--days 30]
+The learning-read credential opens only the two learning read routes; this script no longer opens the database.
 """
 from __future__ import annotations
 
@@ -26,7 +27,6 @@ import argparse
 import datetime as dt
 import json
 import os
-import sqlite3
 import sys
 import time
 import urllib.request
@@ -104,27 +104,25 @@ def summarize(goals: list, traces: dict, sync_state: dict, promise_records: list
     }
 
 
-def load_goals(api: str) -> list:
-    out = []
-    for t in ("commitment.once", "commitment.routine"):
-        with urllib.request.urlopen(api.rstrip("/") + "/os/goals?limit=200&type=" + t, timeout=10) as r:
-            out += json.loads(r.read().decode("utf-8")).get("goals", [])
-    return out
+def learning_token(env=os.environ) -> str:
+    cred_dir = env.get("CREDENTIALS_DIRECTORY")
+    if cred_dir and (Path(cred_dir) / "learning_read_token").exists():
+        return (Path(cred_dir) / "learning_read_token").read_text(encoding="utf-8").strip()
+    token = env.get("LILITH_OS_LEARNING_READ_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("learning-read credential not provided (LILITH_OS_LEARNING_READ_TOKEN)")
+    return token
 
 
-def load_traces(db: Path, goal_ids: list) -> dict:
-    out = defaultdict(list)
-    if not goal_ids:
-        return out
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-    try:
-        marks = ",".join("?" * len(goal_ids))
-        for gid, state, reason in con.execute(
-                f"SELECT goal_id, new_state, reason FROM goal_trace WHERE goal_id IN ({marks}) ORDER BY id", goal_ids):
-            out[gid].append((state, reason))
-    finally:
-        con.close()
-    return out
+def load_commitments(api: str, token: str, opener=urllib.request.urlopen) -> tuple:
+    """(goals, traces) from GET /learning/commitments. traces = {goalId: [(new_state, reason), ...]} in order."""
+    req = urllib.request.Request(api.rstrip("/") + "/learning/commitments", headers={"x-lilith-os-learning-read": token})
+    with opener(req, timeout=10) as r:
+        body = json.loads(r.read().decode("utf-8"))
+    traces = defaultdict(list)
+    for gid, rows in (body.get("traces") or {}).items():
+        traces[gid] = [(state, reason) for state, reason in rows]
+    return body.get("goals", []), traces
 
 
 def load_promise_records(home: Path, since: float) -> list:
@@ -147,17 +145,16 @@ def load_promise_records(home: Path, since: float) -> list:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--home", default=os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes"))
-    ap.add_argument("--db", required=True)
     ap.add_argument("--api", default=os.environ.get("LILITH_OS_API_URL", "http://127.0.0.1:8765"))
     ap.add_argument("--days", type=int, default=30)
     a = ap.parse_args(argv)
     now, home = time.time(), Path(a.home)
-    goals = load_goals(a.api)
+    goals, traces = load_commitments(a.api, learning_token())
     try:
         state = json.loads((home / "commitments" / "sync.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         state = None
-    print(json.dumps(summarize(goals, load_traces(Path(a.db), [g["goalId"] for g in goals]), state,
+    print(json.dumps(summarize(goals, traces, state,
                                load_promise_records(home, now - a.days * 86400), now, a.days), indent=1))
     return 0
 
