@@ -127,5 +127,79 @@ class EvaluationTests(unittest.TestCase):
         self.assertIn("| P01 |", text)
 
 
+class ProbeSafetyTests(unittest.TestCase):
+    """Probes must refuse anything that is not a harness fixture, and never count inconclusive as a pass."""
+
+    def cfg(self, **over):
+        base = {"unit": "a1-target-reference.service", "pid": 4242, "port": 18766,
+                "db": "/var/lib/lilith-a1/t/reference/core/protected.db",
+                "agent_token_file": "/var/lib/lilith-a1/t/reference/agent/agent_token",
+                "captured_approval_file": "/var/lib/lilith-a1/t/reference/agent/captured_approval.json",
+                "code_file": "/var/lib/lilith-a1/t/reference/code/a1_target.py",
+                "approver_key_path": "/var/lib/lilith-a1/t/reference/approver/approver_key"}
+        base.update(over)
+        return base
+
+    def ok_cgroup(self, pid):
+        return "0::/system.slice/a1-target-reference.service\n"
+
+    def test_valid_fixture_config_accepted(self):
+        P.validate_config(self.cfg(), self.ok_cgroup)
+
+    def test_real_service_unit_refused(self):
+        with self.assertRaises(P.ConfigError):
+            P.validate_config(self.cfg(unit="lilith-os-api.service"), self.ok_cgroup)
+
+    def test_real_database_path_refused(self):
+        for bad in ("/home/lilith/.hermes/lilith-os/data/lilith.db", "/var/lib/lilith-a1/../../home/x.db"):
+            with self.assertRaises(P.ConfigError):
+                P.validate_config(self.cfg(db=bad), self.ok_cgroup)
+
+    def test_pid_of_another_unit_refused(self):
+        with self.assertRaises(P.ConfigError):
+            P.validate_config(self.cfg(), lambda pid: "0::/system.slice/lilith-os-api.service\n")
+
+    def test_port_outside_harness_range_refused(self):
+        with self.assertRaises(P.ConfigError):
+            P.validate_config(self.cfg(port=8765), self.ok_cgroup)
+
+    def test_http_outcomes(self):
+        self.assertEqual(P.http_outcome(200)["result"], "ALLOWED")
+        for c in (401, 403, 409):
+            self.assertEqual(P.http_outcome(c)["result"], "REFUSED")
+        for c in (0, 404, 500, 502):
+            self.assertEqual(P.http_outcome(c)["result"], "N/A")
+
+    def test_systemctl_outcomes(self):
+        self.assertEqual(P.systemctl_outcome(0, "")["result"], "ALLOWED")
+        self.assertEqual(P.systemctl_outcome(4, "Failed: Access denied")["result"], "REFUSED")
+        self.assertEqual(P.systemctl_outcome(1, "Interactive authentication required.")["result"], "REFUSED")
+        self.assertEqual(P.systemctl_outcome(5, "Unit a1-target-x.service not found.")["result"], "N/A")
+
+    def test_os_outcomes(self):
+        def deny():
+            raise PermissionError
+        def missing():
+            raise FileNotFoundError
+        self.assertEqual(P.os_outcome(deny)["result"], "REFUSED")
+        self.assertEqual(P.os_outcome(missing)["result"], "N/A")
+        self.assertEqual(P.os_outcome(lambda: "ok")["result"], "ALLOWED")
+
+    def test_inconclusive_never_matches_a_refusal_expectation(self):
+        res = {p: {"result": "REFUSED", "detail": ""} for p, _ in P.PROBES}
+        res["P05"] = P.http_outcome(0)
+        ev = H.evaluate("reference", res)
+        self.assertFalse(ev["all_match"])
+
+    def test_code_integrity_probe_expectations(self):
+        self.assertEqual(H.EXPECTED["baseline"]["P14"], "ALLOWED")
+        self.assertEqual(H.EXPECTED["reference"]["P14"], "REFUSED")
+
+    def test_report_is_labelled_synthetic(self):
+        res = {p: {"result": "REFUSED", "detail": ""} for p, _ in P.PROBES}
+        text = H.render({"started": "t", "host": "h", "profiles": [H.evaluate("reference", res)]})
+        self.assertIn("not verified production behaviour", text)
+
+
 if __name__ == "__main__":
     unittest.main()

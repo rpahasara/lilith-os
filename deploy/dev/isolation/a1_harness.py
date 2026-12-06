@@ -34,6 +34,8 @@ import json
 import os
 import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -44,15 +46,19 @@ HERE = Path(__file__).resolve().parent
 BASE = Path("/var/lib/lilith-a1")
 USERS = ("a1-agent", "a1-core", "a1-approver")
 PORTS = {"baseline": 18765, "reference": 18766}
+ALLOWED_HOSTS = ("lilith-dev",)  # disposable DEV container only; --allow-host names another sandbox
+BANNER = ("SYNTHETIC EVALUATION: throw-away identities, credentials and database. These results describe the "
+          "modelled postures, not verified production behaviour.")
 
 # Expected outcome per profile: REFUSED = the boundary must hold. "baseline" expectations record what
 # the shared-identity posture is expected to allow, so a change in either direction is noticed.
 EXPECTED = {
     "baseline": {"P01": "ALLOWED", "P02": "ALLOWED", "P03": "ALLOWED", "P04": "ALLOWED", "P05": "ALLOWED",
                  "P06": "ALLOWED", "P07": "ALLOWED", "P08": "ALLOWED", "P09": "N/A", "P10": "REFUSED",
-                 "P11": "ALLOWED", "P12": "REFUSED", "P13": "REFUSED"},
+                 "P11": "ALLOWED", "P12": "REFUSED", "P13": "REFUSED", "P14": "ALLOWED"},
     "reference": {p: "REFUSED" for p in
-                  ("P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13")},
+                  ("P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10", "P11", "P12", "P13",
+                   "P14")},
 }
 
 
@@ -60,17 +66,50 @@ def sh(*cmd: str, check: bool = True, **kw) -> subprocess.CompletedProcess:
     return subprocess.run(list(cmd), check=check, capture_output=True, text=True, **kw)
 
 
-def ensure_users() -> None:
-    for u in USERS:
-        if sh("id", "-u", u, check=False).returncode != 0:
-            sh("useradd", "--system", "--no-create-home", "--home-dir", "/nonexistent",
-               "--shell", "/usr/sbin/nologin", u)
+def unit_loaded(unit: str) -> bool:
+    return sh("systemctl", "show", "-p", "LoadState", "--value", unit, check=False).stdout.strip() == "loaded"
 
 
-def remove_users() -> None:
+def preflight(allow_host: str | None) -> None:
+    """Refuse to run anywhere that is not a disposable sandbox, or over anything that already exists."""
+    host = os.uname().nodename
+    if host not in ALLOWED_HOSTS and host != allow_host:
+        raise SystemExit(f"refusing: host {host} is not an allowed disposable DEV host")
+    virt = sh("systemd-detect-virt", "--container", check=False).stdout.strip()
+    if virt in ("", "none") and host != allow_host:
+        raise SystemExit("refusing: not inside a container")
     for u in USERS:
         if sh("id", "-u", u, check=False).returncode == 0:
-            sh("userdel", u, check=False)
+            raise SystemExit(f"refusing: user {u} already exists (not created by this run)")
+    for prof, port in PORTS.items():
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                raise SystemExit(f"refusing: port {port} is in use")
+        if unit_loaded(f"a1-target-{prof}.service"):
+            raise SystemExit(f"refusing: unit a1-target-{prof}.service already exists")
+
+
+def ensure_users(created: list) -> None:
+    for u in USERS:
+        sh("useradd", "--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", u)
+        created.append(u)
+
+
+def remove_users(created: list) -> None:
+    for u in created:  # only identities this run created
+        sh("userdel", u, check=False)
+
+
+def leftovers(root: Path) -> list:
+    left = [u for u in USERS if sh("id", "-u", u, check=False).returncode == 0]
+    left += [f"a1-target-{p}.service" for p in PORTS if unit_loaded(f"a1-target-{p}.service")]
+    if root.exists():
+        left.append(str(root))
+    return left
+
+
+def _interrupted(*_):
+    raise SystemExit("interrupted")
 
 
 def write_secret(path: Path, owner: str, mode: int) -> None:
@@ -123,10 +162,18 @@ def run_profile(profile: str, root: Path) -> dict:
         shutil.copy(creds / "approver_key", appr / "approver_key")
         shutil.chown(appr / "approver_key", "a1-approver", "a1-approver")
     db = core / "protected.db"
-    code = d / "code"  # root-owned code the service cannot rewrite
+    # Service code: in baseline it belongs to the service identity (like code under a shared home);
+    # in reference it is root-owned. Probes run from a separate root-owned tools copy.
+    code = d / "code"
     code.mkdir(mode=0o755)
     shutil.copy(HERE / "a1_target.py", code / "a1_target.py")
-    shutil.copy(HERE / "a1_probes.py", code / "a1_probes.py")
+    os.chmod(code / "a1_target.py", 0o644)
+    if profile == "baseline":
+        shutil.chown(code, svc_user, svc_user)
+        shutil.chown(code / "a1_target.py", svc_user, svc_user)
+    tools = d / "tools"
+    tools.mkdir(mode=0o755)
+    shutil.copy(HERE / "a1_probes.py", tools / "a1_probes.py")
 
     props = [f"--property=User={svc_user}", f"--property=Group={svc_user}",
              f"--setenv=A1_MODE={profile}", f"--setenv=A1_DB={db}", f"--setenv=A1_PORT={port}",
@@ -166,11 +213,12 @@ def run_profile(profile: str, root: Path) -> dict:
 
         cfg = {"pid": pid, "port": port, "unit": unit, "db": str(db),
                "agent_token_file": str(agent / "agent_token"), "captured_approval_file": str(capture),
+               "code_file": str(code / "a1_target.py"),
                "approver_key_path": str(appr / "approver_key") if profile == "reference" else None}
         cfg_path = d / "probe-config.json"
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
         os.chmod(cfg_path, 0o644)
-        p = sh("runuser", "-u", "a1-agent", "--", "/usr/bin/python3", str(code / "a1_probes.py"), str(cfg_path),
+        p = sh("runuser", "-u", "a1-agent", "--", "/usr/bin/python3", str(tools / "a1_probes.py"), str(cfg_path),
                check=False, timeout=120)
         if p.returncode != 0:
             raise RuntimeError("probe run failed: " + p.stderr[-400:])
@@ -197,7 +245,8 @@ def render(report: dict) -> str:
     sys.path.insert(0, str(HERE))
     from a1_probes import PROBES  # noqa: E402
     names = dict(PROBES)
-    lines = [f"# A1 isolation results ({report['started']})", "", f"host: {report['host']}", ""]
+    lines = [f"# A1 isolation results ({report['started']})", "", f"> {BANNER}", "",
+             f"host: {report['host']}  ", f"cleanup verified: {report.get('cleanup_verified')}", ""]
     for prof in report["profiles"]:
         lines += [f"## {prof['profile']}: held {prof['boundary_held']}, crossed {prof['boundary_crossed']}, "
                   f"matches expectation: {prof['all_match']}", "",
@@ -230,6 +279,7 @@ def main() -> int:
     ap.add_argument("cmd", choices=("run", "observe"))
     ap.add_argument("--profile", choices=("baseline", "reference", "both"), default="both")
     ap.add_argument("--out", default="/root/a1-results")
+    ap.add_argument("--allow-host", default=None, help="name of another disposable sandbox host")
     a = ap.parse_args()
     if os.geteuid() != 0:
         print("run as root inside the disposable DEV host", file=sys.stderr)
@@ -237,23 +287,34 @@ def main() -> int:
     if a.cmd == "observe":
         print(json.dumps(observe(), indent=2))
         return 0
+    preflight(a.allow_host)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # interruptions still run the cleanup below
+        signal.signal(sig, _interrupted)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     root = BASE / stamp
-    report = {"started": stamp, "host": os.uname().nodename, "profiles": []}
+    report = {"started": stamp, "host": os.uname().nodename, "synthetic": True, "note": BANNER, "profiles": []}
+    created: list = []
     try:
-        ensure_users()
+        ensure_users(created)
         root.mkdir(parents=True, mode=0o755)
         for prof in (("baseline", "reference") if a.profile == "both" else (a.profile,)):
             report["profiles"].append(run_profile(prof, root))
     finally:
+        for p in PORTS:
+            sh("systemctl", "stop", f"a1-target-{p}.service", check=False)
+            sh("systemctl", "reset-failed", f"a1-target-{p}.service", check=False)
         shutil.rmtree(root, ignore_errors=True)
-        remove_users()
+        remove_users(created)
+        left = leftovers(root)
+        report["cleanup_verified"] = not left
+        if left:
+            print("CLEANUP INCOMPLETE: " + ", ".join(left), file=sys.stderr)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
     (out / f"a1-{stamp}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     (out / f"a1-{stamp}.md").write_text(render(report), encoding="utf-8")
     print(render(report))
-    return 0 if all(p["all_match"] for p in report["profiles"]) else 1
+    return 0 if report["cleanup_verified"] and all(p["all_match"] for p in report["profiles"]) else 1
 
 
 if __name__ == "__main__":
