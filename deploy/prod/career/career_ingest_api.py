@@ -10,7 +10,8 @@ career_extractor_v2.py). Only the storage step is different:
   5. advance the cursor only after every batch was accepted. If anything fails, the cursor stays put and the
      next run re-reads the same window; the API records each message at most once.
 Output keeps the extractor's lines (CAREER_STAGE_CHANGE ..., CAREER INTELLIGENCE V2 OK ...) and adds one
-CAREER_STAGE_CHANGE_JSON line per change carrying the audit id, which the watcher uses to mark the notification sent.
+CAREER_STAGE_CHANGE_JSON line per change carrying the audit id. Notifications are delivered separately, by
+career_notify_sender.py (Phase A4-c1b).
 """
 from __future__ import annotations
 
