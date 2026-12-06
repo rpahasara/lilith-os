@@ -4282,7 +4282,7 @@ def career_intake_notified(payload: dict = _Body(default=None), x_lilith_os_care
 #       - at least one record is ambiguous, the recomputed score is >= 8 and the keeper is the one the resolver's
 #         keeper rule chooses (else 403: an honest resolver never sends it);
 #       - then the API's own, stricter policy, under which a merge is applied or HELD (reported, nothing changed):
-#         neither record is protected (FORGET tombstone, owner-asserted or verified belief); neither has World Model
+#         the erasure ledger is configured (FORGET can be checked); neither record is protected (FORGET tombstone, owner-asserted or verified belief); neither has World Model
 #         beliefs (identity supersession does not exist yet, so a merge would orphan them); the companies and roles
 #         do not conflict; the evidence is anchored (same thread in the same account, or the same company) and is
 #         still >= 8 without the recruiter signal or a cross-account thread match; and the ambiguous record has no
@@ -4573,6 +4573,9 @@ def _resolver_check(conn, guard, merge, apps, acts):
 
     # From here on the request is what the resolver would send; the API's stricter policy decides whether it is
     # applied automatically or stays a reviewable proposal.
+    if guard is None:
+        return score, reasons, ("the World Model erasure ledger is not configured, so FORGET cannot be checked; "
+                                "no automatic merge")
     for app_id in (keep_id, remove_id):
         why = _resolver_protection(conn, guard, app_id)
         if why:
@@ -4704,6 +4707,8 @@ def _resolver_reverse_merge(conn, audit_id, guard=None) -> dict:
         raise _ResolverConflict(f"audit {audit_id} carries no complete reversal record")
     record = json.loads(row[1])
     keep_id, remove_id = record["kept_application_id"], record["removed_application_id"]
+    if guard is None:
+        raise _ResolverRefused("the World Model erasure ledger is not configured, so FORGET cannot be checked")
     for app_id in (keep_id, remove_id):
         why = _resolver_protection(conn, guard, app_id)
         if why:

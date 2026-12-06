@@ -100,6 +100,7 @@ merges through two more routes, with a credential of its own.
      - a recomputed score below 8;
      - a keeper other than the resolver's keeper rule chooses;
   3. **holds** the merge (reported, nothing changed, the rest of the pass proceeds) if:
+     - the World Model erasure ledger is not configured (FORGET cannot be checked; the reversal refuses too);
      - either record is protected: a FORGET tombstone, or an owner-asserted or verified belief;
      - either record has any World Model belief (see *World Model consistency*);
      - the two records name different companies, or conflicting specific roles;
@@ -170,6 +171,7 @@ never combine or rewrite belief values; each claim keeps its own evidence and pr
 Nothing is retracted, deleted or tombstoned by a merge (D-11).
 
 **Activation is blocked until then:**
+- the API holds every merge while the World Model erasure ledger is not configured for it;
 - the API holds any merge involving an application with World Model beliefs;
 - the watcher runs the resolver in dry-run only (no `--apply`).
 

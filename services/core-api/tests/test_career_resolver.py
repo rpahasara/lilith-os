@@ -134,6 +134,11 @@ class Base(unittest.TestCase):
         os.environ["LILITH_OS_WRITE_AUTH"] = "enforced"
         os.environ["LILITH_OS_WRITE_TOKEN"] = WRITE_TOKEN
         os.environ.pop("LILITH_OS_TRUST_LOOPBACK", None)
+        erasure = tempfile.mkdtemp(prefix="erasure-base-")         # a configured, empty World Model erasure ledger
+        self.addCleanup(lambda: [os.remove(os.path.join(erasure, f)) for f in os.listdir(erasure)] and os.rmdir(erasure))
+        Path(erasure, "key").write_bytes(b"k" * 40)
+        os.environ.update(LILITH_WORLD_ERASURE_KEY=os.path.join(erasure, "key"),
+                          LILITH_WORLD_ERASURE_LEDGER=os.path.join(erasure, "ledger.jsonl"))
 
     def merge(self, merges, cred=TOKEN):
         return app.career_resolver_merge({"merges": with_revisions(merges)}, x_lilith_os_career_resolver=cred)
@@ -663,6 +668,12 @@ class TrustBoundary(Base):
             [reason] = self.held([m(3, 4)])
             self.assertIn("owner-asserted or verified", reason)
 
+    def test_an_unconfigured_erasure_ledger_holds_every_merge(self):
+        for name in ("LILITH_WORLD_ERASURE_KEY", "LILITH_WORLD_ERASURE_LEDGER"):
+            os.environ.pop(name)
+        [reason] = self.held([m(1, 2)])
+        self.assertIn("erasure ledger is not configured", reason)
+
     def test_no_merge_orphans_world_model_beliefs(self):
         for app_id in (3, 4):
             add_world_belief(self.db, app_id, "OBSERVED")
@@ -882,6 +893,12 @@ class Reversal(Base):
         for state in ("USER_ASSERTED", "VERIFIED"):
             add_world_belief(self.db, 1, state)
             self.refuses(audit_id, app._ResolverRefused, "owner-asserted or verified")
+
+    def test_an_unconfigured_erasure_ledger_refuses_reversal(self):
+        audit_id = self.merged()
+        for name in ("LILITH_WORLD_ERASURE_KEY", "LILITH_WORLD_ERASURE_LEDGER"):
+            os.environ.pop(name)
+        self.refuses(audit_id, app._ResolverRefused, "erasure ledger is not configured")
 
     def test_concurrent_forget_and_reversal(self):
         audit_id = self.merged()
