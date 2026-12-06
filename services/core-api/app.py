@@ -3998,3 +3998,268 @@ def get_learning_events(kind: str = None, limit: int = 500):
 # ============================================================================
 # END L18 LEARNING EVENTS
 # ============================================================================
+
+
+# ============================================================================
+# CAREER INTAKE (Phase A2): the career watcher's only write path into lilith.db
+# ============================================================================
+#
+# The watcher used to open lilith.db itself. These routes reproduce its writes exactly
+# (career_extractor_v2.save_classification and career_watcher.audit_stage_changes /
+# notify_stage_changes), so its data semantics are unchanged, but they run inside the Core API:
+#   * one narrowly scoped credential, LILITH_OS_CAREER_INTAKE_TOKEN, in header x-lilith-os-career-intake;
+#     no other credential is accepted here (not the general write token), and loopback trust does NOT apply;
+#   * a batch is one BEGIN IMMEDIATE transaction: all of it commits or none of it does;
+#   * idempotent on the Gmail message id (the same key the extractor used); a replayed or concurrent batch
+#     records each message at most once;
+#   * stage-change audit rows are written in the same transaction as the change they describe.
+# Unset or short token: the routes refuse (503) and touch nothing.
+
+CAREER_INTAKE_HEADER = "x-lilith-os-career-intake"
+CAREER_VALID_STAGES = frozenset({"discovered", "applied", "recruiter_contact", "screening", "assessment", "interview",
+                                 "final_interview", "offer", "rejected", "withdrawn", "closed"})
+CAREER_IMPORTANT_STAGES = frozenset({"recruiter_contact", "screening", "assessment", "interview", "final_interview",
+                                     "offer", "rejected"})
+CAREER_STAGE_ORDER = {"discovered": 0, "applied": 1, "recruiter_contact": 2, "screening": 3, "assessment": 4,
+                      "interview": 5, "final_interview": 6, "offer": 7, "rejected": 100, "withdrawn": 100, "closed": 100}
+CAREER_ALWAYS_ADVANCE = frozenset({"rejected", "withdrawn", "closed", "offer"})
+_CAREER_MAX_ITEMS = 200
+_CAREER_MAX_IDS = 500
+
+
+def _require_career_intake_auth(credential) -> None:
+    expected = _os.getenv("LILITH_OS_CAREER_INTAKE_TOKEN", "")
+    if len(expected) < 32:
+        raise HTTPException(status_code=503, detail="CAREER_INTAKE_UNCONFIGURED")
+    if not isinstance(credential, str) or not _hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="CAREER_INTAKE_NOT_AUTHENTICATED")
+
+
+def _career_str(value, limit, *, required=False, name="value"):
+    if value is None or value == "":
+        if required:
+            raise HTTPException(status_code=400, detail=f"{name} required")
+        return None
+    if not isinstance(value, str) or len(value) > limit:
+        raise HTTPException(status_code=400, detail=f"{name} must be a string of at most {limit} characters")
+    return value
+
+
+def _career_item(raw) -> dict:
+    """Validate one classified message. Shapes follow career_extractor_v2 exactly."""
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="each item must be an object")
+    msg, cls, party = raw.get("message"), raw.get("classification"), raw.get("counterparty") or {}
+    if not isinstance(msg, dict) or not isinstance(cls, dict) or not isinstance(party, dict):
+        raise HTTPException(status_code=400, detail="item needs message, classification and counterparty objects")
+    stage = cls.get("stage")
+    if stage not in CAREER_VALID_STAGES:
+        raise HTTPException(status_code=400, detail="classification.stage is not a valid career stage")
+    conf = cls.get("confidence")
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0.0 <= float(conf) <= 1.0:
+        raise HTTPException(status_code=400, detail="classification.confidence must be a number from 0 to 1")
+    source = cls.get("source")
+    if source not in ("python", "lilith"):
+        raise HTTPException(status_code=400, detail="classification.source must be python or lilith")
+    return {
+        "message": {
+            "account": _career_str(msg.get("account"), 40, required=True, name="message.account"),
+            "message_id": _career_str(msg.get("message_id"), 200, required=True, name="message.message_id"),
+            "thread_id": _career_str(msg.get("thread_id"), 200, name="message.thread_id"),
+            "subject": _career_str(msg.get("subject"), 1000, name="message.subject"),
+            "snippet": _career_str(msg.get("snippet"), 4000, name="message.snippet"),
+        },
+        "classification": {
+            "company": _career_str(cls.get("company"), 500, name="classification.company"),
+            "domain": _career_str(cls.get("domain"), 255, name="classification.domain"),
+            "role": _career_str(cls.get("role"), 500, name="classification.role"),
+            "recruiter_name": _career_str(cls.get("recruiter_name"), 300, name="classification.recruiter_name"),
+            "stage": stage, "confidence": float(conf), "source": source,
+        },
+        "counterparty": {
+            "name": _career_str(party.get("name"), 300, name="counterparty.name"),
+            "email": _career_str(party.get("email"), 320, name="counterparty.email"),
+        },
+    }
+
+
+def _career_should_advance(current, new) -> bool:
+    if current == new:
+        return False
+    if new in CAREER_ALWAYS_ADVANCE:
+        return True
+    return CAREER_STAGE_ORDER.get(new, 0) > CAREER_STAGE_ORDER.get(current, 0)
+
+
+def _career_ensure_company(conn, name, domain):
+    if not name:
+        return None
+    row = conn.execute("SELECT id FROM companies WHERE lower(name) = lower(?) LIMIT 1", (name,)).fetchone()
+    if row:
+        return row[0]
+    return conn.execute("INSERT INTO companies(name, domain) VALUES (?, ?)", (name[:160], domain)).lastrowid
+
+
+def _career_ensure_person(conn, name, email, company_id):
+    if not email:
+        return None
+    row = conn.execute("SELECT id FROM people WHERE lower(email) = lower(?) LIMIT 1", (email,)).fetchone()
+    if row:
+        conn.execute("UPDATE people SET name = COALESCE(name, ?), company_id = COALESCE(company_id, ?),"
+                     " updated_at = CURRENT_TIMESTAMP WHERE id = ?", (name, company_id, row[0]))
+        return row[0]
+    return conn.execute("INSERT INTO people(name, email, company_id) VALUES (?, ?, ?)", (name, email, company_id)).lastrowid
+
+
+def _career_already_processed(conn, message_id) -> bool:
+    return conn.execute("SELECT 1 FROM career_activities WHERE source_message_id = ? LIMIT 1",
+                        (message_id,)).fetchone() is not None
+
+
+def _career_save(conn, item) -> dict:
+    """career_extractor_v2.save_classification, statement for statement."""
+    msg, cls, party = item["message"], item["classification"], item["counterparty"]
+    company_id = _career_ensure_company(conn, cls["company"], cls["domain"])
+    recruiter_id = _career_ensure_person(conn, cls["recruiter_name"] or party["name"], party["email"], company_id)
+    existing = None
+    if company_id and cls["role"]:
+        existing = conn.execute("SELECT id, stage FROM job_applications WHERE company_id = ? AND lower(role_title) = lower(?)"
+                                " AND status = 'active' ORDER BY last_activity DESC LIMIT 1",
+                                (company_id, cls["role"])).fetchone()
+    previous_stage = None
+    if existing:
+        app_id, previous_stage = existing[0], existing[1]
+        stage_changed = _career_should_advance(previous_stage, cls["stage"])
+        if stage_changed:
+            conn.execute("UPDATE job_applications SET stage = ?, confidence = MAX(confidence, ?),"
+                         " recruiter_id = COALESCE(recruiter_id, ?), last_activity = CURRENT_TIMESTAMP WHERE id = ?",
+                         (cls["stage"], cls["confidence"], recruiter_id, app_id))
+        else:
+            conn.execute("UPDATE job_applications SET recruiter_id = COALESCE(recruiter_id, ?),"
+                         " last_activity = CURRENT_TIMESTAMP WHERE id = ?", (recruiter_id, app_id))
+        status = "updated"
+    else:
+        app_id = conn.execute("INSERT INTO job_applications(company_id, role_title, stage, source, source_account,"
+                              " confidence, recruiter_id, status) VALUES (?, ?, ?, 'gmail', ?, ?, ?, 'active')",
+                              (company_id, cls["role"] or "Unknown Role", cls["stage"], msg["account"], cls["confidence"],
+                               recruiter_id)).lastrowid
+        stage_changed = cls["stage"] in CAREER_IMPORTANT_STAGES
+        status = "created"
+    conn.execute("INSERT INTO career_activities(application_id, activity_type, title, details, source, source_message_id,"
+                 " source_thread_id, confidence) VALUES (?, ?, ?, ?, 'gmail', ?, ?, ?)",
+                 (app_id, cls["stage"], msg["subject"], msg["snippet"], msg["message_id"], msg["thread_id"],
+                  cls["confidence"]))
+    payload = {"account": msg["account"], "message_id": msg["message_id"], "thread_id": msg["thread_id"],
+               "classification_source": cls["source"]}
+    conn.execute("INSERT INTO career_events(event_type, entity_type, entity_id, source, confidence, payload_json)"
+                 " VALUES (?, 'job_application', ?, 'gmail', ?, ?)",
+                 (f"career.{cls['stage']}", app_id, cls["confidence"], json.dumps(payload, ensure_ascii=False)))
+    out = {"message_id": msg["message_id"], "status": status, "application_id": app_id, "stage_changed": stage_changed}
+    if stage_changed:
+        out["change"] = _career_audit_stage_change(conn, app_id, previous_stage, cls)
+    return out
+
+
+def _career_audit_stage_change(conn, app_id, previous_stage, cls) -> dict:
+    """career_watcher.audit_stage_changes, now inside the same transaction as the change."""
+    row = conn.execute("SELECT ja.id, COALESCE(c.name, 'Unknown') AS company, ja.role_title, ja.stage, ja.source_account"
+                       " FROM job_applications ja LEFT JOIN companies c ON c.id = ja.company_id WHERE ja.id = ?",
+                       (app_id,)).fetchone()
+    company, role, source_account = row[1], row[2], row[4]
+    metadata = {"source": cls["source"], "source_account": source_account, "external_action": False,
+                "notification_pending": True}
+    audit_id = conn.execute(
+        "INSERT INTO os_audit_log(app, action, entity_type, entity_id, actor, confidence, reason, before_json, after_json,"
+        " reversible, metadata_json) VALUES('career', 'stage_change', 'job_application', ?, ?, ?, ?, ?, ?, 1, ?)",
+        (str(app_id), "python" if cls["source"] == "python" else "lilith", cls["confidence"],
+         f"Career stage changed from {previous_stage or 'new'} to {cls['stage']}",
+         json.dumps({"stage": previous_stage}, ensure_ascii=False),
+         json.dumps({"stage": cls["stage"], "company": company, "role": role}, ensure_ascii=False),
+         json.dumps(metadata, ensure_ascii=False))).lastrowid
+    return {"audit_id": audit_id, "application_id": app_id, "previous_stage": previous_stage, "new_stage": cls["stage"],
+            "source": cls["source"], "confidence": cls["confidence"], "company": company, "role": role}
+
+
+def _career_conn():
+    conn = sqlite3.connect(DB, timeout=30, isolation_level=None)
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+@app.post("/career/intake/seen")
+def career_intake_seen(payload: dict = _Body(default=None), x_lilith_os_career_intake: str = _Header(default=None)):
+    """Which of these Gmail message ids are already recorded (lets the watcher skip model calls)."""
+    _require_career_intake_auth(x_lilith_os_career_intake)
+    ids = payload.get("message_ids") if isinstance(payload, dict) else None
+    if not (isinstance(ids, list) and len(ids) <= _CAREER_MAX_IDS
+            and all(isinstance(i, str) and 0 < len(i) <= 200 for i in ids)):
+        raise HTTPException(status_code=400, detail=f"message_ids must list at most {_CAREER_MAX_IDS} ids")
+    conn = _career_conn()
+    try:
+        return {"seen": sorted({i for i in ids if _career_already_processed(conn, i)})}
+    finally:
+        conn.close()
+
+
+@app.post("/career/intake")
+def career_intake(payload: dict = _Body(default=None), x_lilith_os_career_intake: str = _Header(default=None)):
+    """Record a batch of classified career messages in one transaction."""
+    _require_career_intake_auth(x_lilith_os_career_intake)
+    raw = payload.get("items") if isinstance(payload, dict) else None
+    if not (isinstance(raw, list) and 0 < len(raw) <= _CAREER_MAX_ITEMS):
+        raise HTTPException(status_code=400, detail=f"items must list 1..{_CAREER_MAX_ITEMS} classified messages")
+    items = [_career_item(r) for r in raw]  # validate everything before touching the database
+    conn = _career_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            results, seen_now = [], set()
+            for item in items:
+                mid = item["message"]["message_id"]
+                if mid in seen_now or _career_already_processed(conn, mid):
+                    results.append({"message_id": mid, "status": "duplicate"})
+                    continue
+                seen_now.add(mid)
+                results.append(_career_save(conn, item))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="CAREER_INTAKE_STORE_UNAVAILABLE")
+    finally:
+        conn.close()
+    changes = [r.pop("change") for r in results if "change" in r]
+    return {"results": results, "stage_changes": changes,
+            "recorded": sum(r["status"] != "duplicate" for r in results),
+            "duplicates": sum(r["status"] == "duplicate" for r in results)}
+
+
+@app.post("/career/intake/notified")
+def career_intake_notified(payload: dict = _Body(default=None), x_lilith_os_career_intake: str = _Header(default=None)):
+    """Mark stage-change audit rows as notified (career_watcher.notify_stage_changes)."""
+    _require_career_intake_auth(x_lilith_os_career_intake)
+    ids = payload.get("audit_ids") if isinstance(payload, dict) else None
+    if not (isinstance(ids, list) and 0 < len(ids) <= _CAREER_MAX_ITEMS
+            and all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids)):
+        raise HTTPException(status_code=400, detail="audit_ids must list positive integers")
+    conn = _career_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        n = 0
+        for audit_id in ids:  # only career stage-change rows can be marked through this route
+            n += conn.execute(
+                "UPDATE os_audit_log SET metadata_json = json_set(COALESCE(metadata_json, '{}'),"
+                " '$.notification_pending', 0, '$.notification_sent', 1)"
+                " WHERE id = ? AND app = 'career' AND action = 'stage_change'", (audit_id,)).rowcount
+        conn.execute("COMMIT")
+        return {"updated": n}
+    except sqlite3.Error:
+        conn.execute("ROLLBACK") if conn.in_transaction else None
+        raise HTTPException(status_code=503, detail="CAREER_INTAKE_STORE_UNAVAILABLE")
+    finally:
+        conn.close()
+
+# ============================================================================
+# END CAREER INTAKE
+# ============================================================================
