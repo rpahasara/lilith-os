@@ -2,8 +2,8 @@
 
 The Core API (`app.py`, section CAREER CORRECTIONS) stores a correction proposal and derives the frozen action the owner
 approves with the existing K-ROOT signer, as a plain mapping (app.py is deployed on its own). This module is the same
-action as a typed contract, for the owner-evidence verifier, which reuses the unchanged First Memory chain
-(`lilith_owner_memory.admission_v2.verify_owner_authority`). The signer states the same constants in its own payload
+action as a typed contract, for the owner-evidence verifier, which reuses the unchanged First Memory owner-authority
+verification (in the owner memory control service). The signer states the same constants in its own payload
 (its protocol module, never imported here); tests pin all three definitions equal.
 
 The approval is a SUPERSEDE of one fixed tuple with its own purpose:
