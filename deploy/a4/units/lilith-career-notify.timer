@@ -1,0 +1,9 @@
+[Unit]
+Description=LILITH career notifications every 5 minutes
+
+[Timer]
+OnBootSec=7min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

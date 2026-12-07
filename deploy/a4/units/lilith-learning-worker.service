@@ -1,0 +1,36 @@
+# Phase A4-l1: the Slice 15A learning worker as lilith-learning. Manual (no timer): the worker stays shadow and
+# operator-run until the career FORGET extension covers its ledger. It reads career events only through the Core
+# API's learning-read scope; its ledger lives in its own state directory.
+[Unit]
+Description=LILITH learning worker, one run (lilith-learning, Phase A4)
+
+[Service]
+Type=oneshot
+User=lilith-learning
+Group=lilith-learning
+StateDirectory=lilith-learning
+StateDirectoryMode=0700
+Environment=LILITH_OS_API=http://127.0.0.1:8765
+Environment=LILITH_ROUTER_DIR=/opt/lilith-learning/current/lilith_router
+LoadCredential=learning_read_token:/etc/credstore/lilith-learning/learning_read_token
+ExecStart=/usr/bin/python3 -I -B /opt/lilith-learning/current/learning/learning_worker_api.py run --learning-db /var/lib/lilith-learning/cognitive_memory.db
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

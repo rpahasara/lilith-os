@@ -1,0 +1,48 @@
+# Phase A4: the Core API as its own identity. lilith.db is owned by lilith-core; code is a root-owned release.
+# Tokens come from the root-only EnvironmentFile (systemd reads it as root). The API reads two Hermes directories
+# read-only through bind mounts (POSIX ACL read for lilith-core on exactly those directories: a4_install.py acl).
+# Paths for the capture, Privacy and erasure-ledger stores are set in api.env once A4-0 has assigned their custody.
+[Unit]
+Description=LILITH Core API (lilith-core, Phase A4)
+After=network.target
+
+[Service]
+Type=simple
+User=lilith-core
+Group=lilith-core
+EnvironmentFile=/etc/lilith-core/api.env
+Environment=LILITH_DB_PATH=/var/lib/lilith-core/lilith.db
+Environment=LILITH_DATA_DIR=/var/lib/lilith-core
+Environment=HERMES_HOME=/run/lilith-core/hermes-view
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LILITH_REDACTOR_DIR=/opt/lilith-core/current/core-api
+RuntimeDirectory=lilith-core/hermes-view/memories lilith-core/hermes-view/automation/productivity
+StateDirectory=lilith-core
+StateDirectoryMode=0700
+BindReadOnlyPaths=-/home/lilith/.hermes/memories:/run/lilith-core/hermes-view/memories
+BindReadOnlyPaths=-/home/lilith/.hermes/automation/productivity:/run/lilith-core/hermes-view/automation/productivity
+ExecStart=/opt/lilith-core/venv/bin/python -I -B -m uvicorn --app-dir /opt/lilith-core/current/core-api app:app --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
