@@ -59,7 +59,8 @@ class CareerProjectionTests(unittest.TestCase):
 
     def test_career_response_shape_is_unchanged(self):
         keys = {"id", "summary", "content", "category", "entity_type", "entities", "kind", "confidence",
-                "importance", "pinned", "tags", "provenance", "created_at", "updated_at", "last_accessed", "related"}
+                "importance", "pinned", "tags", "provenance", "created_at", "updated_at", "last_accessed", "related",
+                "knowledge"}           # Cognitive Integrity: received message vs interpreted activity (additive)
         for record in self.records.values():
             self.assertEqual(set(record), keys)
         self.assertEqual([e["id"] for e in self.records["career_activity_100"]["entities"]],

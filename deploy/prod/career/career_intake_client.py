@@ -92,20 +92,26 @@ class CareerIntakeClient:
         return out
 
     def seen(self, message_ids) -> set[str]:
+        """Ids already recorded or owner-quarantined (both are skipped before any model call). The quarantined ones
+        are also kept in `self.quarantined` for the run line."""
         ids, seen = list(dict.fromkeys(message_ids)), set()
+        self.quarantined = set()
         for i in range(0, len(ids), MAX_IDS):
-            seen.update(self._call("/career/intake/seen", {"message_ids": ids[i:i + MAX_IDS]})["seen"])
+            out = self._call("/career/intake/seen", {"message_ids": ids[i:i + MAX_IDS]})
+            seen.update(out["seen"])
+            self.quarantined.update(out.get("quarantined") or ())
         return seen
 
     def submit(self, items) -> dict:
         """Record items in batches of MAX_ITEMS. A batch commits whole or not at all; a retry is idempotent."""
-        total = {"results": [], "stage_changes": [], "recorded": 0, "duplicates": 0}
+        total = {"results": [], "stage_changes": [], "recorded": 0, "duplicates": 0, "quarantined": 0}
         for i in range(0, len(items), MAX_ITEMS):
             out = self._call("/career/intake", {"items": items[i:i + MAX_ITEMS]})
             total["results"] += out["results"]
             total["stage_changes"] += out["stage_changes"]
             total["recorded"] += out["recorded"]
             total["duplicates"] += out["duplicates"]
+            total["quarantined"] += out.get("quarantined", 0)
         return total
 
     def notified(self, audit_ids) -> int:
