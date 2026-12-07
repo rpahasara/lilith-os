@@ -883,11 +883,13 @@ _PREP_STATE_PATH = PROD / "state/meeting_prep_state.json"
 _FOLLOWUPS_PATH = PROD / "followups/followups.json"
 _BRIEFS_DIR = PROD / "state/meeting_prep_briefs"
 
-# Re-use the production redactor as defence-in-depth on any text we return.
+# Re-use the production redactor as defence-in-depth on any text we return. Under its own identity (Phase A4) the API
+# loads it from its root-owned release (LILITH_REDACTOR_DIR), never from the agent-writable productivity directory.
 try:
     import sys as _sys
-    if str(PROD) not in _sys.path:
-        _sys.path.insert(0, str(PROD))
+    _REDACTOR_DIR = str(_os.getenv("LILITH_REDACTOR_DIR", "") or PROD)
+    if _REDACTOR_DIR not in _sys.path:
+        _sys.path.insert(0, _REDACTOR_DIR)
     from redact_sensitive import redact_sensitive as _redact  # type: ignore
 except Exception:
     def _redact(v):

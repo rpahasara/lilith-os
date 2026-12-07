@@ -1,0 +1,16 @@
+# Phase A4-b1: daily encrypted backup of the A4 stores, then rotation. Root, no network, writes only the backup
+# directory. PROD activation is a separate decision (D5).
+[Unit]
+Description=LILITH encrypted backup and rotation (Phase A4)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /opt/lilith-core/current/a4/a4_backup.py backup --config /etc/lilith-backup/backup.json
+ExecStartPost=/usr/bin/python3 -I -B /opt/lilith-core/current/a4/a4_backup.py rotate --config /etc/lilith-backup/backup.json
+ProtectSystem=strict
+ReadWritePaths=/var/backups/lilith-core /etc/lilith-backup/gnupg
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+UMask=0077

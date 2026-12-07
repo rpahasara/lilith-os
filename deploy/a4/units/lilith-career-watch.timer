@@ -1,0 +1,10 @@
+[Unit]
+Description=LILITH career watcher every 15 minutes (lilith-career)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

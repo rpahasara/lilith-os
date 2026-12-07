@@ -1,0 +1,9 @@
+[Unit]
+Description=LILITH backup verification, weekly
+
+[Timer]
+OnCalendar=Mon *-*-* 04:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

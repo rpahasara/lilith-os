@@ -1,0 +1,16 @@
+# Phase A4-c1b: the career notification sender, on the agent's side (lilith), with its own career-notify scope.
+# It holds the Discord credential Hermes already has, and no career-intake or resolver credential.
+[Unit]
+Description=LILITH career notification sender (lilith, Phase A4)
+After=lilith-core-api.service
+
+[Service]
+Type=oneshot
+User=lilith
+Group=lilith
+Environment=LILITH_OS_API=http://127.0.0.1:8765
+LoadCredential=career_notify_token:/etc/credstore/lilith-career-notify/career_notify_token
+ExecStart=/usr/bin/python3 -I -B /opt/lilith-career/current/career/career_notify_sender.py
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+PrivateTmp=yes
