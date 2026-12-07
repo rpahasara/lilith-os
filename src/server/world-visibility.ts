@@ -45,6 +45,9 @@ export const SOURCE_LABELS: Readonly<Record<string, string>> = {
 const LIFECYCLE = new Set(["ACTIVE", "CONFLICTED", "STALE", "SUPERSEDED"]);
 const EPISTEMIC = new Set(["OBSERVED", "USER_ASSERTED", "INFERRED", "VERIFIED"]);
 const TIERS = new Set(["high", "medium", "low", "unknown"]);
+// The owner's career correction governing a belief (ADR-0017): its state and scope only, never its ids.
+const CORRECTION_STATES = new Set(["CONFIRMED", "DISPUTED", "RETRACTED", "QUARANTINED"]);
+const CORRECTION_SCOPES = new Set(["application", "field"]);
 const SOURCE_CLASS = /^[A-Z][A-Z_]{0,39}$/;
 const CODE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const STAMP = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)?(?:Z|[+-]\d{2}:?\d{2})?$/;
@@ -90,6 +93,9 @@ function safeBelief(b: unknown): Json {
   need(observed !== false && expires !== false, "observed/expiry");
   need(x.provenance === undefined || Array.isArray(x.provenance), "provenance");
   need(x.contradicted_by === undefined || Array.isArray(x.contradicted_by), "conflicts");
+  const oc = x.owner_correction;
+  need(oc === undefined || oc === null || (obj(oc) && CORRECTION_STATES.has(oc.state as string)
+    && CORRECTION_SCOPES.has(oc.scope as string)), "owner correction");
   return {
     key: x.key,
     entity_type: x.entity_type,
@@ -107,6 +113,7 @@ function safeBelief(b: unknown): Json {
     revision: x.revision,
     // only how many unresolved conflicts there are; the refs themselves are not needed
     contradicted_by: ((x.contradicted_by as unknown[]) ?? []).map(() => "conflict"),
+    owner_correction: obj(oc) ? { state: oc.state, scope: oc.scope } : null,
   };
 }
 

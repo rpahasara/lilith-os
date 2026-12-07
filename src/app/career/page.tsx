@@ -57,7 +57,7 @@ export default function CareerPage() {
               <LilithInsights insights={data.insights} />
             </div>
           </div>
-          <ApplicationDetail application={selected} activity={data.activity} onClose={() => setSelected(null)} />
+          <ApplicationDetail application={selected} activity={data.activity} onClose={() => setSelected(null)} canCorrect={!data.isDemo} />
         </>
       )}
     </div>

@@ -79,6 +79,7 @@ function FactRow({ belief, selected, onOpen }: { belief: Belief; selected: boole
         <span className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-micro text-ink-faint">
           <Lifecycle belief={belief} />
           <span>{EPISTEMIC[belief.epistemicState]?.label ?? humanize(belief.epistemicState)}</span>
+          {belief.ownerCorrection && <span className="text-wine-bright/80">{OWNER_CORRECTION[belief.ownerCorrection.state]}</span>}
           <span aria-hidden>·</span>
           <span>{belief.provenance.length} {belief.provenance.length === 1 ? "piece" : "pieces"} of evidence</span>
         </span>
@@ -95,6 +96,14 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
     </div>
   );
 }
+
+/** The owner's correction of a career belief (ADR-0017), in words; corrections are made under Career → Corrections. */
+const OWNER_CORRECTION: Record<NonNullable<Belief["ownerCorrection"]>["state"], string> = {
+  CONFIRMED: "You confirmed",
+  DISPUTED: "You disputed",
+  RETRACTED: "You retracted",
+  QUARANTINED: "Test email",
+};
 
 /** The read-only inspector for one belief. */
 function Inspector({ belief, subject, notice }: { belief: Belief; subject: string; notice?: string }) {
@@ -116,6 +125,7 @@ function Inspector({ belief, subject, notice }: { belief: Belief; subject: strin
           <Eyebrow>How LILITH received this</Eyebrow>
           <p className="mt-1 text-sm font-medium text-ink">{epi?.label ?? humanize(belief.epistemicState)}</p>
           <p className="mt-0.5 text-xs leading-relaxed text-ink-faint">{epi?.detail}</p>
+          {belief.ownerCorrection && <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">{OWNER_CORRECTION[belief.ownerCorrection.state]} ({belief.ownerCorrection.scope === "field" ? "this field" : "the whole application"}).</p>}
         </div>
         <div className="rounded-2xl border border-white/[0.06] bg-white/[0.02] p-3">
           <Eyebrow>Status</Eyebrow>

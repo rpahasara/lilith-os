@@ -58,7 +58,31 @@ export interface Application {
   nextAction?: NextAction;
   /** true when Lilith detects a pending follow-up signal. */
   followUp?: boolean;
+  /** What kind of knowledge each field is, and the owner's correction (ADR-0017). Absent from older backends. */
+  knowledge?: ApplicationKnowledge;
 }
+
+/**
+ * Received, interpreted, confirmed: a career email is RECEIVED; the stage, role and company LILITH read from it are
+ * its INTERPRETATION; only the owner's own confirmation makes a field "you confirmed". Nothing here is "verified".
+ */
+export type KnowledgeLabel = "interpreted" | "you_confirmed" | "disputed" | "retracted";
+export type CorrectableField = "stage" | "role" | "company";
+
+export interface ApplicationKnowledge {
+  labels: Partial<Record<CorrectableField, KnowledgeLabel>>;
+  /** The owner's application-level correction, if any (CONFIRMED, DISPUTED). */
+  state: string | null;
+  /** Messages of this application the owner retracted or marked as test emails. */
+  hiddenMessages: number;
+}
+
+export const KNOWLEDGE_LABEL: Record<KnowledgeLabel, { label: string; detail: string; tone: "faint" | "green" | "amber" | "rose" }> = {
+  interpreted: { label: "Interpreted", detail: "Read from a received email by the classifier. It may be wrong.", tone: "faint" },
+  you_confirmed: { label: "You confirmed", detail: "You confirmed this value. Not independently verified.", tone: "green" },
+  disputed: { label: "Disputed", detail: "You disputed this. It stays disputed until you resolve it.", tone: "amber" },
+  retracted: { label: "Retracted", detail: "You retracted this. LILITH treats it as unknown.", tone: "rose" },
+};
 
 export interface PipelineStage {
   stage: Stage;
@@ -71,6 +95,10 @@ export interface ActivityEvent {
   text: string;
   company?: string;
   kind: "stage" | "recruiter" | "insight" | "action" | "system";
+  /** The application this activity belongs to, when the backend names it. */
+  applicationId?: string;
+  /** A live activity row (a received message, interpreted); only these can be corrected. */
+  correctable?: boolean;
 }
 
 export interface Insight {
