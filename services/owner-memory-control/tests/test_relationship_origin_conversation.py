@@ -273,8 +273,10 @@ class RelationshipOriginConversationTests(unittest.TestCase):
     # ------------------------------------------------------- 7. no new privilege, purpose or writer ---
 
     def test_no_unauthorized_privilege_signer_route_or_writer(self):
+        # The one other purpose is the owner career correction (ADR-0017, CI-2), never a memory purpose.
         self.assertEqual(SIGNER_WIRE.SIGNER_PURPOSES, frozenset({C.LONG_TERM_PERSONAL_PROJECT_RECALL,
-                                                                 MA.LONG_TERM_OWNER_RELATIONSHIP_ORIGIN_RECALL}))
+                                                                 MA.LONG_TERM_OWNER_RELATIONSHIP_ORIGIN_RECALL,
+                                                                 SIGNER_WIRE.CAREER_CORRECTION_PURPOSE}))
         # The signer's own restatement of the family equals the Core API definition.
         self.assertEqual((SIGNER_WIRE.RELATIONSHIP_ORIGIN_PURPOSE, SIGNER_WIRE.RELATIONSHIP_ORIGIN_IDENTITY,
                           SIGNER_WIRE.RELATIONSHIP_ORIGIN_VALUE_SCHEMA),

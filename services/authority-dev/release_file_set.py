@@ -70,7 +70,9 @@ TEST_FILES = frozenset({"test_authority_dev_foundation.py", "test_custody_prepar
                         # OWNER_PROD: the production profile beside DEV_SYNTHETIC (P2).
                         "test_owner_prod_profile.py",
                         # OWNER_PROD: the production ceremony forms (P3).
-                        "test_owner_prod_ceremony.py"})
+                        "test_owner_prod_ceremony.py",
+                        # Cognitive Integrity CI-2: the career-correction purpose through the DEV vertical.
+                        "test_career_correction_signer.py"})
 # Owner ceremony tooling (B1b-3d L2, B1b-3e PR-1S). Never runtime payload; the
 # keygen is shipped separately as the release member `cli/lilith-authority-keygen-dev`.
 CEREMONY_FILES = frozenset({"lilith_authority_keygen_dev.py", "install_authority_dev.py",

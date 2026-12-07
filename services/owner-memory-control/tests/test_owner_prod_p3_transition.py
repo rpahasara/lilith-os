@@ -48,10 +48,15 @@ sha, done = FT.sha, FT.done
 
 
 def build_new(root: Path, wheelhouse: Path) -> dict[str, bytes]:
-    """The P3 NEW payload (archive layout v3): this tree's build (its runtime members are the 88a1168 bytes)."""
+    """The P3 NEW payload (archive layout v3): the build with every runtime member at its 88a1168 bytes. The tree
+    has moved on (the career-correction purpose changes `lilith_authority_dev/protocol.py`), as it moved past
+    d82f7da."""
     import build_authority_dev_release as B
+    import release_file_set as RFS
 
-    return B.build_payloads(root, wheelhouse)
+    source_of = {target: source for source, target in RFS.RUNTIME_SOURCE_MAP.items()}
+    return {member: H.IL.old_source_bytes(source_of[member], NEW) if member in source_of else data
+            for member, data in B.build_payloads(root, wheelhouse).items()}
 
 
 class P3Host(H.E23Host):

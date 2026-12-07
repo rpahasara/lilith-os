@@ -39,16 +39,24 @@ class ContractTests(unittest.TestCase):
             self.skipTest("shallow clone without the merge commit")
         self.assertEqual(merged.returncode, 0)
         source_of = {target: source for source, target in RFS.RUNTIME_SOURCE_MAP.items()}
+        moved = set()
         for member, data in RFS.runtime_payloads(ROOT).items():
             if member not in source_of:
                 continue
             new = subprocess.run(["git", "-C", str(ROOT), "show", f"{C.NEW_RELEASE}:{source_of[member]}"],
                                  capture_output=True, check=True).stdout
-            self.assertEqual(new, data, member)
+            if new != data:
+                moved.add(member)
+        # Only the unreleased CI-2 signer source has moved past NEW (pinned exactly).
+        self.assertEqual(moved, set(H.CI2_TREE_DELTA))
 
     def test_the_delta_is_the_git_bytes_of_d82f7da_against_this_tree(self):
         source_of = {target: source for source, target in RFS.RUNTIME_SOURCE_MAP.items()}
-        current = RFS.runtime_payloads(ROOT)
+        current = dict(RFS.runtime_payloads(ROOT))
+        for member in H.CI2_TREE_DELTA:                          # the P3 NEW bytes, not the unreleased CI-2 source
+            current[member] = subprocess.run(["git", "-C", str(ROOT), "show",
+                                              f"{C.NEW_RELEASE}:{source_of[member]}"],
+                                             capture_output=True, check=True).stdout
         self.assertEqual(set(C.PAYLOAD_DELTA), set(H.OWNER_PROD_TREE_DELTA))
         for member, (before, after) in C.PAYLOAD_DELTA.items():
             old = subprocess.run(["git", "-C", str(ROOT), "show", f"{C.OLD_RELEASE}:{source_of[member]}"],

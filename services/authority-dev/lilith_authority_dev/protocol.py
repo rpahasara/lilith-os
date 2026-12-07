@@ -30,6 +30,13 @@ relationship origin, and only as CREATE of its one tuple (`RelationshipOriginAct
 the signer's own payload, rather than imported: the Core API module that defines the family
 (`lilith_memory.memory_action_v2`) is not release payload, and a test pins the two definitions equal. The First
 Interaction purpose stays refused: its identity is permanently suppressed (F9c2 FORGET).
+
+Career correction (ADR-0017 D-14, Cognitive Integrity CI-2, DEV signer code only): the owner's approval of one Core API
+career-correction proposal, only as SUPERSEDE of its one tuple (`CareerCorrectionActionV1`). Its own purpose and tuple
+give domain separation from the memory purposes; the action binds the proposal (actorRefId), the exact targets and
+their expected state (payloadDigest) and the correction revision (expectedActiveRevisionId); the challenge carries the
+expiry; issuance is single use and witnessed exactly like the other purposes. The Core API definition
+(`lilith_memory.career_correction`, and `app.py` CC_*) is pinned equal by a test.
 """
 
 from __future__ import annotations
@@ -82,8 +89,14 @@ RELATIONSHIP_ORIGIN_PURPOSE = "LONG_TERM_OWNER_RELATIONSHIP_ORIGIN_RECALL"
 RELATIONSHIP_ORIGIN_IDENTITY = ("OWNER_PROVIDED_RELATIONSHIP_ORIGIN", "lilith.core.relationship",
                                 "origin.owner-statement")
 RELATIONSHIP_ORIGIN_VALUE_SCHEMA = "OwnerRelationshipOriginV1"
-# The only purposes this signer attests. Each is also gated by L04's canonical config and tuple registry.
-SIGNER_PURPOSES = frozenset({C.LONG_TERM_PERSONAL_PROJECT_RECALL, RELATIONSHIP_ORIGIN_PURPOSE})
+# The career-correction approval as the signer attests it (equal to lilith_memory.career_correction).
+CAREER_CORRECTION_PURPOSE = "OWNER_CAREER_CORRECTION"
+CAREER_CORRECTION_IDENTITY = ("OWNER_CAREER_CORRECTION", "lilith.core.career", "correction.batch")
+CAREER_CORRECTION_VALUE_SCHEMA = "CareerCorrectionBatchV1"
+# The only purposes this signer attests. The memory purposes are also gated by L04's canonical config and tuple
+# registry; the correction purpose by the Core API's proposal store.
+SIGNER_PURPOSES = frozenset({C.LONG_TERM_PERSONAL_PROJECT_RECALL, RELATIONSHIP_ORIGIN_PURPOSE,
+                             CAREER_CORRECTION_PURPOSE})
 _ACTION_FIELDS = frozenset({
     "schemaVersion", "actorRefId", "operation", "memoryClass", "subjectNamespace", "subjectKey",
     "valueSchema", "payloadDigest", "expectedActiveRevisionId", "restoreRevisionId", "purpose",
@@ -103,6 +116,27 @@ class RelationshipOriginActionV1(C.FrozenMemoryActionV1):
         if (self.operation, tuple(self.identity), self.value_schema) != (
                 C.CREATE, RELATIONSHIP_ORIGIN_IDENTITY, RELATIONSHIP_ORIGIN_VALUE_SCHEMA):
             raise C.ContractError("relationship origin is CREATE of its one tuple only")
+
+
+@dataclass(frozen=True)
+class CareerCorrectionActionV1(C.FrozenMemoryActionV1):
+    """A career-correction approval: the unchanged `FrozenMemoryActionV1` fields and digest encoding; valid only as
+    SUPERSEDE of the one correction tuple with its value schema (every other field checked by the base validator)."""
+
+    def validate(self) -> None:
+        if self.purpose != CAREER_CORRECTION_PURPOSE:
+            raise C.ContractError("purpose is unsupported")
+        fields = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
+        C.FrozenMemoryActionV1(**{**fields, "purpose": C.LONG_TERM_PERSONAL_PROJECT_RECALL}).validate()
+        if (self.operation, tuple(self.identity), self.value_schema) != (
+                C.SUPERSEDE, CAREER_CORRECTION_IDENTITY, CAREER_CORRECTION_VALUE_SCHEMA):
+            raise C.ContractError("career correction is SUPERSEDE of its one tuple only")
+
+
+# Each attested purpose with the one action type that carries it; a purpose-specific tuple never rides another purpose.
+_ACTION_TYPES = {RELATIONSHIP_ORIGIN_PURPOSE: RelationshipOriginActionV1,
+                 CAREER_CORRECTION_PURPOSE: CareerCorrectionActionV1}
+_PURPOSE_TUPLES = {RELATIONSHIP_ORIGIN_IDENTITY, CAREER_CORRECTION_IDENTITY}
 
 
 class ProtocolError(ValueError):
@@ -223,14 +257,14 @@ def parse_issue_request(payload: dict[str, Any]) -> IssueOwnerEvidenceRequestV1:
     purpose = raw_action["purpose"]
     if not isinstance(purpose, str) or purpose not in SIGNER_PURPOSES:
         raise ProtocolError("INVALID_ACTION")
-    action_type = RelationshipOriginActionV1 if purpose == RELATIONSHIP_ORIGIN_PURPOSE else C.FrozenMemoryActionV1
+    action_type = _ACTION_TYPES.get(purpose, C.FrozenMemoryActionV1)
     try:
         action = action_type(*(raw_action[key] for key in (
             "schemaVersion", "actorRefId", "operation", "memoryClass", "subjectNamespace", "subjectKey",
             "valueSchema", "payloadDigest", "expectedActiveRevisionId", "restoreRevisionId", "purpose",
         )))
         action.validate()
-        if action_type is C.FrozenMemoryActionV1 and tuple(action.identity) == RELATIONSHIP_ORIGIN_IDENTITY:
+        if action_type is C.FrozenMemoryActionV1 and tuple(action.identity) in _PURPOSE_TUPLES:
             raise C.ContractError("purpose and memory tuple do not match")
     except (C.ContractError, TypeError, ValueError) as exc:
         raise ProtocolError("INVALID_ACTION") from exc
