@@ -1527,11 +1527,110 @@ def _capture_store():
 
 
 _request_peer = _contextvars.ContextVar("lilith_request_peer", default=None)
+_request_route = _contextvars.ContextVar("lilith_request_route", default=(None, None))   # (method, route template)
+_request_client = _contextvars.ContextVar("lilith_request_client", default=(None, None))  # (client credential, tag)
+
+
+# ============================================================================
+# SCOPED CLIENTS AND LOOPBACK OBSERVATION (Phase A4-1)
+# ============================================================================
+#
+# On-host clients (the router inside the Hermes gateway, Hermes cron scripts, the Hermes CLI) reached the API through
+# loopback trust. Each now has its own credential that opens exactly the routes it uses:
+#   * header x-lilith-os-client carries the credential; a client that sends it is decided by its scope alone
+#     (in scope: allowed; anything else: 403), never by loopback trust or the general tokens;
+#   * header x-lilith-os-client-tag is an optional self-declared name, used only to label observation records.
+# LILITH_OS_TRUST_LOOPBACK:
+#   "1"        loopback callers are trusted (today's behaviour);
+#   "observe"  still trusted, but each request that would fail without that trust is logged to stderr as one JSON
+#              line: method, route template, the status it would get, and the tag. Never a credential, header value,
+#              query string, path parameter or body;
+#   other      not trusted.
+
+CLIENT_HEADER = "x-lilith-os-client"
+CLIENT_TAG_HEADER = "x-lilith-os-client-tag"
+_CLIENT_TAG = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+# scope -> (environment variable holding its credential, the (method, route template) pairs it opens)
+CLIENT_SCOPES = {
+    "router-read": ("LILITH_OS_ROUTER_READ_TOKEN", frozenset({
+        ("GET", "/os/world"), ("GET", "/os/world/{key}"), ("GET", "/os/tasks"), ("GET", "/os/drafts"),
+        ("GET", "/os/goals"), ("GET", "/os/goals/focus"), ("GET", "/career/applications"),
+        ("GET", "/os/owner-memory"),
+    })),
+    "hermes-goals": ("LILITH_OS_HERMES_GOALS_TOKEN", frozenset({
+        ("GET", "/os/goals"), ("POST", "/os/goals"), ("POST", "/os/goals/{goal_id}/transition"),
+    })),
+    "owner-memory-propose": ("LILITH_OS_OWNER_MEMORY_TOKEN", frozenset({
+        ("GET", "/os/owner-memory"), ("POST", "/os/owner-memory"), ("GET", "/os/learning-events"),
+        ("POST", "/os/learning-events"), ("GET", "/os/goals"),
+    })),
+}
+
+
+def _route_template(scope):
+    """The matched route's template (never the raw path), or None."""
+    from starlette.routing import Match
+    for route in app.router.routes:
+        match, _ = route.matches(scope)
+        if match == Match.FULL:
+            return getattr(route, "path", None)
+    return None
+
+
+def _client_scope(credential):
+    """The scope whose configured credential (>= 32 characters) equals this one, or None."""
+    if not isinstance(credential, str) or not credential:
+        return None
+    found = None
+    for scope, (env, _routes) in CLIENT_SCOPES.items():
+        expected = _os.getenv(env, "")
+        if len(expected) >= 32 and _hmac.compare_digest(credential.encode("utf-8"), expected.encode("utf-8")):
+            found = scope
+    return found
+
+
+def _client_decision():
+    """None when no client credential was sent; otherwise None to allow or (status, detail)."""
+    credential, _tag = _request_client.get()
+    if credential is None:
+        return None
+    scope = _client_scope(credential)
+    if scope is None:
+        return 401, "CLIENT_NOT_AUTHENTICATED"
+    if _request_route.get() not in CLIENT_SCOPES[scope][1]:
+        return 403, "CLIENT_SCOPE_DENIED"
+    return None
+
+
+def _loopback_mode() -> str:
+    value = _os.getenv("LILITH_OS_TRUST_LOOPBACK", "")
+    return "trusted" if value == "1" else "observe" if value == "observe" else "off"
+
+
+def _observe_would_fail(status, detail) -> None:
+    method, template = _request_route.get()
+    _credential, tag = _request_client.get()
+    record = {"event": "LOOPBACK_WOULD_FAIL", "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "method": method, "route": template or "UNMATCHED", "status": status, "detail": detail,
+              "client_tag": tag if isinstance(tag, str) and _CLIENT_TAG.match(tag) else None}
+    import sys as _sys
+    print(json.dumps(record, sort_keys=True), file=_sys.stderr, flush=True)
+
+
+def _loopback_allows(status, detail) -> bool:
+    """Called only after the caller's credential failed. True when loopback trust lets the request through."""
+    if _request_peer.get() not in ("127.0.0.1", "::1"):
+        return False
+    mode = _loopback_mode()
+    if mode == "observe":
+        _observe_would_fail(status, detail)
+        return True
+    return mode == "trusted"
 
 
 def _trusted_local_caller() -> bool:
     """The on-host router. Off by default. A token adds nothing against a process that already runs as the same user and can read the database itself, and IAP arrives from its own range, never loopback."""
-    return _os.getenv("LILITH_OS_TRUST_LOOPBACK", "") == "1" and _request_peer.get() in ("127.0.0.1", "::1")
+    return _loopback_mode() != "off" and _request_peer.get() in ("127.0.0.1", "::1")
 
 
 def _write_auth_state() -> str:
@@ -1549,12 +1648,18 @@ def _require_write_auth(credential) -> None:
         return
     if state == "refused":
         raise HTTPException(status_code=503, detail="WRITE_AUTH_UNCONFIGURED")
-    if _trusted_local_caller():
+    if _request_client.get()[0] is not None:   # a scoped client is decided by its scope alone
+        blocked = _client_decision()
+        if blocked:
+            raise HTTPException(status_code=blocked[0], detail=blocked[1])
         return
-    if not isinstance(credential, str) or not _hmac.compare_digest(
+    if isinstance(credential, str) and _hmac.compare_digest(
         credential.encode("utf-8"), _os.getenv("LILITH_OS_WRITE_TOKEN", "").encode("utf-8")
     ):
-        raise HTTPException(status_code=401, detail="WRITE_NOT_AUTHENTICATED")
+        return
+    if _loopback_allows(401, "WRITE_NOT_AUTHENTICATED"):
+        return
+    raise HTTPException(status_code=401, detail="WRITE_NOT_AUTHENTICATED")
 
 
 # Owner-content reads. Deny by default: every GET is protected unless listed here, so a new route can't be left open by forgetting it.
@@ -1578,18 +1683,24 @@ def _read_auth_decision(path, credential, trust_local=True):
         return None
     if state == "refused":
         return 503, "READ_AUTH_UNCONFIGURED"
-    if trust_local and _trusted_local_caller():
-        return None
-    if not isinstance(credential, str) or not _hmac.compare_digest(
+    if trust_local and _request_client.get()[0] is not None:   # a scoped client is decided by its scope alone
+        return _client_decision()
+    if isinstance(credential, str) and _hmac.compare_digest(
         credential.encode("utf-8"), _os.getenv("LILITH_OS_READ_TOKEN", "").encode("utf-8")
     ):
-        return 401, "READ_NOT_AUTHENTICATED"
-    return None
+        return None
+    if trust_local and _loopback_allows(401, "READ_NOT_AUTHENTICATED"):
+        return None
+    return 401, "READ_NOT_AUTHENTICATED"
 
 
 @app.middleware("http")
 async def _owner_read_gate(request, call_next):
     _request_peer.set(request.client.host if request.client else None)
+    scope = getattr(request, "scope", None) or {"type": "http", "method": request.method, "path": request.url.path,
+                                                "root_path": ""}
+    _request_route.set((request.method, _route_template(scope)))
+    _request_client.set((request.headers.get(CLIENT_HEADER), request.headers.get(CLIENT_TAG_HEADER)))
     if request.method in ("GET", "HEAD"):
         if request.url.path in _LEARNING_READS:   # scoped: only the learning-read credential, never the general gate
             blocked = _learning_read_decision(request.headers.get(LEARNING_READ_HEADER))

@@ -21,6 +21,16 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 API = os.environ.get("LILITH_OS_API_URL", "http://127.0.0.1:8765")
+
+
+def _client_headers(base=None) -> dict:
+    """Phase A4-1: this client's scoped Core API credential (LILITH_OS_OWNER_MEMORY_TOKEN), when delivered, and its observation tag."""
+    out = dict(base or {})
+    out["x-lilith-os-client-tag"] = "owner-memory-sync"
+    token = os.environ.get("LILITH_OS_OWNER_MEMORY_TOKEN", "")
+    if token:
+        out["x-lilith-os-client"] = token
+    return out
 STATE = "memory-review/world_sync.json"
 SEEN = "memory-review/seen.jsonl"
 SEP = "\n§\n"
@@ -80,7 +90,7 @@ def pending_ids(home: Path) -> set:
 
 def post(body: dict) -> dict:
     req = urllib.request.Request(API + "/os/owner-memory", data=json.dumps(body).encode("utf-8"), method="POST",
-                                 headers={"Content-Type": "application/json"})
+                                 headers=_client_headers({"Content-Type": "application/json"}))
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -109,7 +119,7 @@ def _ops(rec: dict) -> list:
 
 def get(include_superseded: bool = True) -> list:
     url = API + "/os/owner-memory" + ("?include_superseded=1" if include_superseded else "")
-    with urllib.request.urlopen(url, timeout=15) as resp:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_client_headers()), timeout=15) as resp:
         return json.loads(resp.read().decode("utf-8"))["entries"]
 
 

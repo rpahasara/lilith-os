@@ -28,6 +28,17 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Iterable, List, Optional, Tuple
 
+
+def _client_request(url):
+    """Phase A4-1: a plain GET of url with the router's scoped Core API credential (LILITH_OS_ROUTER_READ_TOKEN,
+    from the gateway's root-owned EnvironmentFile) when delivered, and the router's observation tag."""
+    headers = {"accept": "application/json", "x-lilith-os-client-tag": "router"}
+    token = __import__("os").environ.get("LILITH_OS_ROUTER_READ_TOKEN", "")
+    if token:
+        headers["x-lilith-os-client"] = token
+    return urllib.request.Request(url, headers=headers)
+
+
 KINDS = ("preference", "boundary")
 GLOBAL, CASUAL, TECHNICAL = "global", "casual", "technical"
 MAX_SELECTED = 3
@@ -110,7 +121,7 @@ class ApprovedPreferenceSource:
     def _entries(self) -> list:
         if self._fetch is not None:
             return self._fetch()
-        with urllib.request.urlopen(self._api + "/os/owner-memory", timeout=API_TIMEOUT) as resp:
+        with urllib.request.urlopen(_client_request(self._api + "/os/owner-memory"), timeout=API_TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8")).get("entries", [])
 
     def current(self) -> Tuple[SocialPreferenceV1, ...]:

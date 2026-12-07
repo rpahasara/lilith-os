@@ -41,7 +41,18 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
 from pathlib import Path
+
+
+def _client_request(url):
+    """Phase A4-1: a plain GET of url with the router's scoped Core API credential (LILITH_OS_ROUTER_READ_TOKEN,
+    from the gateway's root-owned EnvironmentFile) when delivered, and the router's observation tag."""
+    headers = {"accept": "application/json", "x-lilith-os-client-tag": "router"}
+    token = __import__("os").environ.get("LILITH_OS_ROUTER_READ_TOKEN", "")
+    if token:
+        headers["x-lilith-os-client"] = token
+    return urllib.request.Request(url, headers=headers)
 
 DEV_IMPORT_STUB = False
 DEV_UNIFIED_COGNITION = True
@@ -111,7 +122,8 @@ def _governed_get(path, timeout=GET_TIMEOUT_MAX):
         return None
     budget[0] -= 1
     try:
-        req = urllib.request.Request(API_BASE + path, headers={"accept": "application/json"}, method="GET")
+        req = urllib.request.Request(API_BASE + path, headers=_client_request(API_BASE + path).headers,
+                                     method="GET")
         with _OPENER.open(req, timeout=min(float(timeout), GET_TIMEOUT_MAX)) as resp:
             if resp.getcode() != 200:
                 return None
