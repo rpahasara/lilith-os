@@ -23,6 +23,17 @@ import time
 import urllib.request
 from typing import Callable, List, Optional, Tuple
 
+
+def _client_request(url):
+    """Phase A4-1: a plain GET of url with the router's scoped Core API credential (LILITH_OS_ROUTER_READ_TOKEN,
+    from the gateway's root-owned EnvironmentFile) when delivered, and the router's observation tag."""
+    headers = {"accept": "application/json", "x-lilith-os-client-tag": "router"}
+    token = __import__("os").environ.get("LILITH_OS_ROUTER_READ_TOKEN", "")
+    if token:
+        headers["x-lilith-os-client"] = token
+    return urllib.request.Request(url, headers=headers)
+
+
 FAILED_WINDOW_S = 7 * 86400
 CACHE_SECONDS = 60.0
 NOTE = ("[Something you owe them: {items}. If it fits this moment, own it briefly in your own words: no excuses, "
@@ -80,7 +91,8 @@ class UnresolvedSource:
     def _load(self) -> list:
         if self._fetch is not None:
             return self._fetch()
-        with urllib.request.urlopen(self._api + "/os/goals?limit=200&type=commitment.once", timeout=1.5) as resp:
+        with urllib.request.urlopen(_client_request(self._api + "/os/goals?limit=200&type=commitment.once"),
+                                    timeout=1.5) as resp:
             return json.loads(resp.read().decode("utf-8")).get("goals", [])
 
     def pending(self) -> List[dict]:

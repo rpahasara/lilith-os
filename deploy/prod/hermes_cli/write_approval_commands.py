@@ -37,6 +37,16 @@ import urllib.request as _urlrequest
 from pathlib import Path as _Path
 
 _LILITH_API = _os.environ.get("LILITH_OS_API_URL", "http://127.0.0.1:8765")
+
+
+def _client_headers(base=None) -> dict:
+    """Phase A4-1: this client's scoped Core API credential (LILITH_OS_OWNER_MEMORY_TOKEN), when delivered, and its observation tag."""
+    out = dict(base or {})
+    out["x-lilith-os-client-tag"] = "hermes-cli-approval"
+    token = _os.environ.get("LILITH_OS_OWNER_MEMORY_TOKEN", "")
+    if token:
+        out["x-lilith-os-client"] = token
+    return out
 _LILITH_DELIM = "\n§\n"
 _LILITH_FILES = {"user": "USER.md", "memory": "MEMORY.md"}
 
@@ -60,7 +70,7 @@ def lilith_memory_id(store: str, text: str) -> str:
 
 def _lilith_post(body: dict) -> dict:
     req = _urlrequest.Request(_LILITH_API + "/os/owner-memory", data=json.dumps(body).encode("utf-8"),
-                              method="POST", headers={"Content-Type": "application/json"})
+                              method="POST", headers=_client_headers({"Content-Type": "application/json"}))
     try:
         with _urlrequest.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -132,7 +142,7 @@ def lilith_record_approval(rec: dict, post=None, now=None) -> None:
 
 def _lilith_event_post(body: dict) -> None:
     req = _urlrequest.Request(_LILITH_API + "/os/learning-events", data=json.dumps(body).encode("utf-8"),
-                              method="POST", headers={"Content-Type": "application/json"})
+                              method="POST", headers=_client_headers({"Content-Type": "application/json"}))
     with _urlrequest.urlopen(req, timeout=10) as resp:
         resp.read()
 

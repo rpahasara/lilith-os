@@ -133,7 +133,8 @@ class TimelineTests(unittest.TestCase):
         src = self.tl.OwnerMemorySource(api="http://127.0.0.1:8765")
         with mock.patch.object(self.tl.urllib.request, "urlopen", side_effect=urlopen):
             self.assertEqual(len(src.current()), 4)
-        self.assertEqual(seen, ["http://127.0.0.1:8765/os/owner-memory?include_superseded=1"])   # a plain GET, no body
+        self.assertEqual([r.full_url for r in seen], ["http://127.0.0.1:8765/os/owner-memory?include_superseded=1"])
+        self.assertEqual([(r.get_method(), r.data) for r in seen], [("GET", None)])   # a plain GET, no body
         text = (ROOT / "deploy/prod/lilith_router/timeline.py").read_text(encoding="utf-8")
         for verb in ("POST", "PUT", "PATCH", "DELETE", "method="):
             self.assertNotIn(verb, text)

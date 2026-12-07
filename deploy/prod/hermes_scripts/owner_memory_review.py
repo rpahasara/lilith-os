@@ -54,6 +54,16 @@ SEEN = "memory-review/seen.jsonl"
 API = os.environ.get("LILITH_OS_API_URL", "http://127.0.0.1:8765")
 
 
+def _client_headers(base=None) -> dict:
+    """Phase A4-1: this client's scoped Core API credential (LILITH_OS_OWNER_MEMORY_TOKEN), when delivered, and its observation tag."""
+    out = dict(base or {})
+    out["x-lilith-os-client-tag"] = "owner-memory-review"
+    token = os.environ.get("LILITH_OS_OWNER_MEMORY_TOKEN", "")
+    if token:
+        out["x-lilith-os-client"] = token
+    return out
+
+
 def review_timezone(home: Path):
     """(tzinfo, name): Hermes' own setting (HERMES_TIMEZONE, else `timezone:` in config.yaml), else UTC. An unknown or
     unreadable zone falls back to UTC; the name is always printed, so a date is never ambiguous."""
@@ -189,7 +199,8 @@ OUTCOME_FIELDS = (("COMPLETED", "completedAt", "completed"), ("FAILED", "failedA
 def _goals(query: str = "limit=200"):
     """Goals from the Goals store (read-only GET /os/goals), or None when it cannot be read."""
     try:
-        with urllib.request.urlopen(API + "/os/goals?" + query, timeout=5) as resp:
+        with urllib.request.urlopen(urllib.request.Request(API + "/os/goals?" + query, headers=_client_headers()),
+                                    timeout=5) as resp:
             goals = json.loads(resp.read().decode("utf-8")).get("goals", [])
     except Exception:
         return None
@@ -446,7 +457,8 @@ def snapshot(home: Path = HOME) -> int:
 def _api(method: str, path: str, body=None):
     import urllib.request
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(API + path, data=data, method=method, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(API + path, data=data, method=method,
+                                 headers=_client_headers({"Content-Type": "application/json"}))
     with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

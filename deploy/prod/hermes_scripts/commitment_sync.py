@@ -50,6 +50,16 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 API = os.environ.get("LILITH_OS_API_URL", "http://127.0.0.1:8765")
+
+
+def _client_headers(base=None) -> dict:
+    """Phase A4-1: this client's scoped Core API credential (LILITH_OS_HERMES_GOALS_TOKEN), when delivered, and its observation tag."""
+    out = dict(base or {})
+    out["x-lilith-os-client-tag"] = "commitment-sync"
+    token = os.environ.get("LILITH_OS_HERMES_GOALS_TOKEN", "")
+    if token:
+        out["x-lilith-os-client"] = token
+    return out
 STATE = "commitments/sync.json"
 STATE_VERSION = 2
 GRACE_S = 30 * 60
@@ -214,7 +224,8 @@ PATH = {
 
 def _api(method: str, path: str, body=None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(API + path, data=data, method=method, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(API + path, data=data, method=method,
+                                 headers=_client_headers({"Content-Type": "application/json"}))
     with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

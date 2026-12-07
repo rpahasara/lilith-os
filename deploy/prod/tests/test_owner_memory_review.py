@@ -245,7 +245,7 @@ class CommitmentSectionTests(unittest.TestCase):
             def __exit__(self, *a): return False
 
         def urlopen(url, timeout=5):
-            return Resp(once if "type=commitment.once" in url else life + once)
+            return Resp(once if "type=commitment.once" in getattr(url, "full_url", url) else life + once)
         return unittest.mock.patch.object(OMR.urllib.request, "urlopen", side_effect=urlopen)
 
     def iso(self, ts):
