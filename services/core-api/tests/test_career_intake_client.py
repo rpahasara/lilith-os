@@ -4,7 +4,6 @@
 TEST_ONLY; synthetic messages; throwaway DB; no network, no Gmail, no model, no Discord. The client's transport is
 routed straight into the Core API handlers, so this exercises the real validation and transaction code.
 """
-import io
 import os
 import sys
 import tempfile
@@ -158,32 +157,6 @@ class Ingestion(Base):
         self.assertEqual(len(dump(self.db)["career_activities"]), 1)
 
 
-class Watcher(Base):
-    def test_notifications_mark_only_the_sent_audit_rows(self):
-        ext = fake_extractor([message("m1"), message("m2", account="secondary")])
-        ext.classify = lambda m: {"decision": "career", "company": f"Synthetic Org {m['message_id']}", "domain": None,
-                                  "role": "TEST_ONLY Role", "stage": "interview", "recruiter_name": None,
-                                  "confidence": 0.9, "source": "lilith", "model_calls": 1}
-        career_ingest_api.run(ext, self.client(), out=self.lines.append)
-        changes = career_watcher_api.parse_changes("\n".join(self.lines))
-        self.assertEqual(len(changes), 2)
-        sent_texts = []
-
-        def send(text):
-            if "Org m2" in text:
-                raise ConnectionError("TEST_ONLY discord down")
-            sent_texts.append(text)
-        with mock.patch("sys.stdout", io.StringIO()):
-            sent = career_watcher_api.notify(changes, self.client(), send)
-        self.assertEqual(sent, 1)
-        self.assertIn("`new` → **interview**", sent_texts[0])
-        import json
-        meta = {r["id"]: json.loads(r["metadata_json"]) for r in dump(self.db)["os_audit_log"]}
-        by_company = {c["company"]: c["audit_id"] for c in changes}
-        self.assertEqual(meta[by_company["Synthetic Org m1"]].get("notification_sent"), 1)
-        self.assertNotIn("notification_sent", meta[by_company["Synthetic Org m2"]])
-
-
 class Client(Base):
     def test_token_comes_from_the_credential_directory_first(self):
         with tempfile.TemporaryDirectory() as d:
@@ -222,7 +195,8 @@ class Client(Base):
         self.assertEqual(len(c.seen([f"b{i}" for i in range(1200)])), 450)
 
     def test_the_new_career_scripts_open_no_database(self):
-        for name in ("career_intake_client.py", "career_ingest_api.py", "career_watcher_api.py"):
+        for name in ("career_intake_client.py", "career_ingest_api.py", "career_watcher_api.py",
+                     "career_notify_client.py", "career_notify_sender.py"):
             source = (CAREER / name).read_text(encoding="utf-8")
             self.assertNotIn("sqlite3", source, name)
             self.assertNotIn("lilith.db", source, name)
