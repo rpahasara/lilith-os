@@ -54,9 +54,10 @@ OWNER_PROD_TREE_DELTA = OWNER_PROD_CHANGED | frozenset({
     "lilith_authority_dev/server.py", "lilith_authority_host/inputs.py", "lilith_authority_host/paths.py",
     "lilith_authority_root/cli.py"})
 OWNER_PROD_SOURCES = frozenset(SOURCE_OF[m] for m in OWNER_PROD_TREE_DELTA)
-# Cognitive Integrity CI-2 (DEV signer source, not released): the career-correction purpose moves the tree past the
-# pinned OWNER_PROD P3 NEW release (88a1168) in exactly this member. Release tests compare against 88a1168 git bytes.
-CI2_TREE_DELTA = frozenset({"lilith_authority_dev/protocol.py"})
+# Cognitive Integrity (DEV signer source, not released): the career-correction purpose (CI-2) and the First Memory
+# bridge form `career-correction` move the tree past the pinned OWNER_PROD P3 NEW release (88a1168) in exactly these
+# members. Release tests compare against 88a1168 git bytes.
+CI2_TREE_DELTA = frozenset({"lilith_authority_dev/protocol.py", "lilith_authority_root/cli.py"})
 # Only members the E-23 era release carries (RR-39's layout-v3 additions, e.g. the shared verifier, are not).
 OWNER_PROD_INSTALLED = OWNER_PROD_CHANGED - V3.ADDED_RUNTIME_PATHS
 # Every repository member whose installed bytes differ, and every member the installed release does not carry.
