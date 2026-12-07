@@ -107,7 +107,8 @@ class CareerCorrectionHostTests(unittest.TestCase):
         self.offers = []
 
     def host(self, **paths):
-        return V.FirstMemoryDevVerticalTests.host(self, correction_journal=self.journal, **paths)
+        journal = Path(self.tmp.name) / "f9-drill" / "career-correction.journal.json"
+        return V.FirstMemoryDevVerticalTests.host(self, correction_journal=journal, **paths)
 
     def signs(self, offer):
         self.offers.append(offer)

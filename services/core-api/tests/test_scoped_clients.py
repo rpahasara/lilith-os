@@ -27,10 +27,12 @@ CRED = {
     "router-read": "TEST_ONLY-router-read-" + "a" * 32,
     "hermes-goals": "TEST_ONLY-hermes-goals-" + "b" * 32,
     "owner-memory-propose": "TEST_ONLY-owner-memory-" + "c" * 32,
+    "owner-correction-commit": "TEST_ONLY-owner-correction-" + "d" * 32,
 }
 READ, WRITE = "TEST_ONLY-general-read-" + "g" * 32, "TEST_ONLY-general-write-" + "w" * 32
 ENV = {"LILITH_OS_ROUTER_READ_TOKEN": CRED["router-read"], "LILITH_OS_HERMES_GOALS_TOKEN": CRED["hermes-goals"],
-       "LILITH_OS_OWNER_MEMORY_TOKEN": CRED["owner-memory-propose"], "LILITH_OS_READ_TOKEN": READ,
+       "LILITH_OS_OWNER_MEMORY_TOKEN": CRED["owner-memory-propose"],
+       "LILITH_OS_OWNER_CORRECTION_TOKEN": CRED["owner-correction-commit"], "LILITH_OS_READ_TOKEN": READ,
        "LILITH_OS_WRITE_TOKEN": WRITE, "LILITH_OS_READ_AUTH": "enforced", "LILITH_OS_WRITE_AUTH": "enforced"}
 GOAL = {"type": "test_only.synthetic", "title": "TEST_ONLY", "source": "SYSTEM_MAINTENANCE", "owner": "user",
         "priority": "NORMAL"}
