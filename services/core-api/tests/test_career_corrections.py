@@ -265,6 +265,36 @@ class Authority(Base):
             app._request_client.reset(c)
         self.assertEqual(self.authority.calls, [])
 
+    def test_the_host_commit_credential_alone_applies_nothing(self):
+        """The First Memory host's `owner-correction-commit` scope reaches apply, but the Core API then needs the owner's
+        own WebAuthn proof over that proposal (the real chain: authority-dev test_career_correction_host)."""
+        a = self.fixture()["Synthetic Test Org B"]
+        p = self.propose("retract", [{"kind": "application", "ref": a}])
+        commit = "TEST_ONLY-owner-correction-commit-" + "c" * 32
+        os.environ["LILITH_OS_OWNER_CORRECTION_TOKEN"] = commit
+        before = self.dump()
+        shapes = {k: {} for k in app.CC_APPROVAL_FIELDS}
+        c = app._request_client.set((commit, None))
+        r = app._request_route.set(("POST", "/os/world/corrections/apply"))
+        try:
+            for approval, refusal in (({}, (400, "OWNER_APPROVAL_MALFORMED")),
+                                      (FakeOwnerAuthority.evidence_for(p["action"]), (400, "OWNER_APPROVAL_MALFORMED")),
+                                      (shapes, (400, "OWNER_APPROVAL_MALFORMED")),
+                                      (dict(shapes, challenge="{}"), (503, "OWNER_REGISTRATION_UNAVAILABLE"))):
+                with self.subTest(refusal=refusal):
+                    self.assertEqual(self.code(lambda: app.post_world_correction_apply(
+                        {"proposal_id": p["proposal_id"], "approval": approval}, x_lilith_os_write=None)), refusal)
+            app._request_route.set(("POST", "/os/world/corrections/proposals"))
+            self.assertEqual(self.code(lambda: app.post_world_correction_proposal(
+                {"action": "retract", "targets": [{"kind": "application", "ref": a}]}, x_lilith_os_write=None)),
+                (403, "CLIENT_SCOPE_DENIED"))
+        finally:
+            app._request_route.reset(r)
+            app._request_client.reset(c)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.authority.calls, [])
+        self.assertIn("Synthetic Test Org B", self.visible_companies())
+
     def test_wrong_target_and_replayed_evidence_are_refused(self):
         apps = self.fixture()
         p1 = self.propose("retract", [{"kind": "application", "ref": apps["Synthetic Test Org B"]}])

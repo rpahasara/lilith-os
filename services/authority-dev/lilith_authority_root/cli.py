@@ -9,7 +9,7 @@ command prints one JSON object on stdout; a refusal prints
 
 | CLI | forms |
 | --- | --- |
-| `lilith-authority-ledger-dev` | `provision <registryVersion>`, `observe` (root); `provision-as-signer <registryVersion>` (signer uid, via runuser); `first-memory <remember\\|recall> <session>` (root; the First Memory bridge below); `first-memory-context` (root; the read-only Hermes context below) |
+| `lilith-authority-ledger-dev` | `provision <registryVersion>`, `observe` (root); `provision-as-signer <registryVersion>` (signer uid, via runuser); `first-memory <remember\\|recall\\|career-correction> <session>` (root; the First Memory bridge below); `first-memory-context` (root; the read-only Hermes context below) |
 | `lilith-authority-hold-dev` | `observe`, `create-initial-held`, `release-initial <approvedPackageDigest> <inputs.json>`, `create-successor-held <ROTATION\\|KEY_COMPROMISE_RECOVERY> <N>`, `create-maintenance-held <authorizationId> <targetRegistryVersion>`, `create-custody-debt-held <N>`, `release-ceremony <ceremonyId> <approvedReadinessDigest> <successor-inputs.json>` |
 | `lilith-authority-verify-dev` | `eligibility <inputs.json>`, `full <inputs.json>`, `genesis-candidate <registryVersion> <updatedAt>` |
 | `lilith-recovery-witness-owner-dev` | `health`, `read`, `bootstrap <registryVersion> <updatedAt>`, `execute-head-advance <authorization.json> <targetRegistryVersion>`, `execute-epoch-advance <authorization.json> <targetRegistryVersion>` |
@@ -258,7 +258,7 @@ FIRST_MEMORY_TREE = "/opt/lilith-first-memory-dev/current"
 FIRST_MEMORY_ENTRY = FIRST_MEMORY_TREE + "/services/owner-memory-control/tools/first_memory_dev_host.py"
 FIRST_MEMORY_PYTHON = P.CURRENT_RELEASE + "/venv/bin/python"
 FIRST_MEMORY_USER = "lilith"
-FIRST_MEMORY_FORMS = ("remember", "recall")
+FIRST_MEMORY_FORMS = ("remember", "recall", "career-correction")   # the last: an owner-approved career correction
 BRIDGE_FD = 3
 BRIDGE_MAX_REQUESTS = 64
 BRIDGE_OPERATIONS = frozenset({AP.ISSUE_OWNER_EVIDENCE}) | AP.USE_OPERATIONS

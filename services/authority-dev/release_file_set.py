@@ -74,7 +74,7 @@ TEST_FILES = frozenset({"test_authority_dev_foundation.py", "test_custody_prepar
                         # Cognitive Integrity CI-2: the career-correction purpose through the DEV vertical.
                         "test_career_correction_signer.py",
                         # Cognitive Integrity: the integrated synthetic acceptance (one email, end to end).
-                        "test_cognitive_integrity_acceptance.py"})
+                        "test_cognitive_integrity_acceptance.py", "test_career_correction_host.py"})
 # Owner ceremony tooling (B1b-3d L2, B1b-3e PR-1S). Never runtime payload; the
 # keygen is shipped separately as the release member `cli/lilith-authority-keygen-dev`.
 CEREMONY_FILES = frozenset({"lilith_authority_keygen_dev.py", "install_authority_dev.py",

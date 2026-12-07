@@ -1654,6 +1654,11 @@ CLIENT_SCOPES = {
         # Cognitive Integrity: Hermes may PROPOSE a career correction (a pending row); it can never apply one
         ("POST", "/os/world/corrections/proposals"), ("GET", "/os/world/corrections/review"),
     })),
+    # Cognitive Integrity: the First Memory host commits an owner-approved correction. The credential alone authorizes
+    # nothing: the apply route also verifies the owner's own WebAuthn proof over that exact proposal (CAREER CORRECTIONS)
+    "owner-correction-commit": ("LILITH_OS_OWNER_CORRECTION_TOKEN", frozenset({
+        ("GET", "/os/world/corrections/proposals/{proposal_id}"), ("POST", "/os/world/corrections/apply"),
+    })),
 }
 
 
@@ -5867,7 +5872,13 @@ def get_world_correction_proposal(proposal_id: str):
             row = None
         if row is None:
             raise HTTPException(status_code=404, detail="UNKNOWN_PROPOSAL")
-        return _cc_proposal_wire(conn, row, _cc_index(conn))
+        out = _cc_proposal_wire(conn, row, _cc_index(conn))
+        if row["correction_id"]:            # what an interrupted host commit recovers from (opaque ids only)
+            done = conn.execute("SELECT correction_id, revision, evidence_id FROM world_correction"
+                                " WHERE proposal_id = ?", (proposal_id,)).fetchone()
+            if done is not None:
+                out["applied"] = {"correction_id": done[0], "revision": done[1], "evidence_id": done[2]}
+        return out
     finally:
         conn.close()
 
@@ -6060,19 +6071,190 @@ def _cc_apply_locked(conn, proposal, document, verified, now):
             "applications": apps}
 
 
+# ---- the First Memory host's commit (owner proof checked here too) -------------------------------------------------
+# The First Memory host runs the approval on the existing K-ROOT chain: the owner's WebAuthn proof, the signer's
+# evidence, a signer RESERVE. It then commits here with the `owner-correction-commit` credential. That credential
+# authorizes nothing by itself: the Core API verifies the owner's own WebAuthn assertion over a challenge bound to
+# exactly this stored proposal, against the root-installed owner registration. A proposal applies once and an evidence
+# id once (UNIQUE). The signer-side RESERVE / CONFIRM / ABANDON stay with the host, which alone reaches the signer.
+
+CC_COMMIT_SCOPE = "owner-correction-commit"
+CC_APPROVAL_FIELDS = frozenset({"evidence", "challenge", "challengeRecord", "assertion", "ownerCredential"})
+CC_CHALLENGE_PROTOCOL = "LILITH_OWNER_MEMORY_PROOF"
+CC_CHALLENGE_DOMAIN = b"LILITH_OWNER_MEMORY_CHALLENGE_V2\x00"       # the V2 owner challenge (WebAuthn challenge bytes)
+CC_EVIDENCE_DOMAIN = b"LILITH_ACTOR_EVIDENCE_V2\x00"                # the signer's evidence signing bytes
+CC_CHALLENGE_MAX = timedelta(seconds=60)
+CC_REGISTRATION_ENV = {"LILITH_OWNER_REGISTRATION_DEV": "dev", "LILITH_OWNER_REGISTRATION_PROD": "prod"}
+CC_REGISTRATION_FIELDS = frozenset({"protocol", "schemaVersion", "environment", "ownerPrincipal", "rpId", "origin",
+                                    "registryTupleVersion", "privacyNoticeVersion", "brokerReleases", "credentials"})
+_CC_REGISTRATION_OWNER_UID = 0          # root installs the registration; TEST sets its own uid
+
+
+def _cc_now():
+    return datetime.now(timezone.utc)
+
+
+def _cc_registration():
+    """The root-installed owner registration (`LILITH_OS_OWNER_REGISTRATION`): owner principal, relying party, origin
+    and the registered PUBLIC credentials. Missing, foreign-owned, writable or malformed: no correction commits."""
+    import stat as _stat
+    path = _os.getenv("LILITH_OS_OWNER_REGISTRATION", "")
+    try:
+        if not path:
+            raise ValueError("unset")
+        for item in (Path(path), Path(path).parent):
+            meta = _os.lstat(item)
+            if meta.st_uid != _CC_REGISTRATION_OWNER_UID or meta.st_mode & 0o022 or _stat.S_ISLNK(meta.st_mode):
+                raise ValueError("untrusted")
+        document = json.loads(Path(path).read_bytes())
+        if not isinstance(document, dict) or set(document) != CC_REGISTRATION_FIELDS \
+                or CC_REGISTRATION_ENV.get(document["protocol"]) != document["environment"] \
+                or type(document["schemaVersion"]) is not int or document["schemaVersion"] != 1 \
+                or not all(isinstance(document[k], str) and document[k] for k in ("ownerPrincipal", "rpId", "origin")) \
+                or not isinstance(document["credentials"], list):
+            raise ValueError("malformed")
+        return document
+    except (OSError, ValueError, KeyError, TypeError):
+        raise CorrectionRefused("OWNER_REGISTRATION_UNAVAILABLE", 503)
+
+
+def _cc_b64u(value):
+    import base64 as _base64
+    if not isinstance(value, str):
+        raise ValueError("not base64url")
+    return _base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def _cc_instant(value):
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _cc_owner_proof(wire, approval):
+    """The owner's WebAuthn proof over the V2 challenge for exactly this proposal's frozen action. Returns what the
+    apply needs; every refusal is a closed code."""
+    def reject(code):
+        raise CorrectionRefused("OWNER_PROOF_REJECTED:" + code, 403)
+
+    if not isinstance(approval, dict) or set(approval) != CC_APPROVAL_FIELDS \
+            or not isinstance(approval["challenge"], str) or not isinstance(approval["assertion"], dict) \
+            or not isinstance(approval["evidence"], dict):
+        raise CorrectionRefused("OWNER_APPROVAL_MALFORMED", 400)
+    try:
+        import rfc8785
+        from fido2 import cbor
+        from fido2.cose import CoseKey
+        from fido2.server import Fido2Server
+        from fido2.webauthn import (AttestedCredentialData, AuthenticationResponse, AuthenticatorAssertionResponse,
+                                    AuthenticatorData, CollectedClientData, PublicKeyCredentialRpEntity,
+                                    UserVerificationRequirement)
+    except ImportError:
+        raise CorrectionRefused("OWNER_PROOF_UNAVAILABLE", 503)
+    registration = _cc_registration()
+    raw, assertion, evidence = approval["challenge"], approval["assertion"], approval["evidence"]
+    try:
+        challenge = json.loads(raw)
+        if not isinstance(challenge, dict) or rfc8785.dumps(challenge) != raw.encode("utf-8"):
+            raise ValueError("noncanonical")
+    except (ValueError, TypeError, rfc8785.CanonicalizationError):
+        reject("CHALLENGE_NONCANONICAL")
+    digest = _cc_digest(wire)
+    request = {"protocol": "LILITH_CAREER_CORRECTION_APPROVAL", "proposalId": wire["actorRefId"], "actionDigest": digest}
+    expected = {
+        "protocol": CC_CHALLENGE_PROTOCOL, "schemaVersion": 2, "ownerPrincipal": registration["ownerPrincipal"],
+        "rpId": registration["rpId"], "deploymentEnvironment": registration["environment"], "actionDigest": digest,
+        "requestDigest": _hashlib.sha256(json.dumps(request, sort_keys=True).encode("ascii")).hexdigest(),
+        "payloadDigest": wire["payloadDigest"], "operation": wire["operation"], "memoryClass": wire["memoryClass"],
+        "subjectNamespace": wire["subjectNamespace"], "subjectKey": wire["subjectKey"], "purpose": wire["purpose"],
+        "memoryItemId": wire["actorRefId"], "expectedActiveRevisionId": wire["expectedActiveRevisionId"],
+        "restoreTargetRevisionId": None, "restoreTargetDigest": None}
+    missing = object()
+    if any(type(challenge.get(k, missing)) is not type(v) or challenge[k] != v for k, v in expected.items()):
+        reject("ACTION_BINDING_MISMATCH")
+    try:
+        issued, expires = _cc_instant(challenge["issuedAt"]), _cc_instant(challenge["expiresAt"])
+    except (KeyError, TypeError, ValueError):
+        reject("CHALLENGE_TIME_INVALID")
+    now = _cc_now()
+    if not issued <= now < expires or expires - issued > CC_CHALLENGE_MAX:
+        reject("CHALLENGE_EXPIRED")
+    evidence_id = evidence.get("evidenceId")
+    if not (isinstance(evidence_id, str) and 0 < len(evidence_id) <= 128) \
+            or evidence.get("challengeId") != challenge.get("challengeId") or evidence.get("actionDigest") != digest \
+            or evidence.get("environment") != registration["environment"]:
+        reject("EVIDENCE_BINDING_MISMATCH")
+    record = assertion.get("credentialRecordId")
+    credential = next((c for c in registration["credentials"]
+                       if isinstance(c, dict) and c.get("recordId") == record), None)
+    if credential is None or credential.get("status") != "ACTIVE" or credential.get("algorithm") != -7 \
+            or credential.get("ownerPrincipal") != registration["ownerPrincipal"] \
+            or credential.get("rpId") != registration["rpId"] \
+            or assertion.get("credentialId") != credential.get("credentialId"):
+        reject("CREDENTIAL_NOT_AUTHORIZED")
+    try:
+        client_raw = _cc_b64u(assertion["clientDataJSON"])
+        client = json.loads(client_raw)
+        if not isinstance(client, dict) or client.get("crossOrigin", False) is not False:
+            raise ValueError("client data")
+        cose, rest = cbor.decode_from(_cc_b64u(credential["publicKeyCose"]))
+        if rest or not isinstance(cose, dict) or cose.get(3) != -7:
+            raise ValueError("unsupported COSE key")
+        public = AttestedCredentialData.create(b"\x00" * 16, _cc_b64u(credential["credentialId"]), CoseKey.parse(cose))
+        response = AuthenticationResponse(raw_id=public.credential_id, response=AuthenticatorAssertionResponse(
+            client_data=CollectedClientData(client_raw),
+            authenticator_data=AuthenticatorData(_cc_b64u(assertion["authenticatorData"])),
+            signature=_cc_b64u(assertion["signature"])))
+        server = Fido2Server(PublicKeyCredentialRpEntity(name="LILITH owner proof", id=registration["rpId"]),
+                             verify_origin=lambda value: value == registration["origin"])
+        _, state = server.authenticate_begin([public], user_verification=UserVerificationRequirement.REQUIRED,
+                                             challenge=_hashlib.sha256(CC_CHALLENGE_DOMAIN + raw.encode("utf-8")).digest())
+        server.authenticate_complete(state, [public], response)
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, AttributeError):
+        reject("INVALID_WEBAUTHN_ASSERTION")
+    try:
+        signed = rfc8785.dumps({k: v for k, v in evidence.items() if k != "signature"})
+    except (TypeError, ValueError, rfc8785.CanonicalizationError):
+        reject("EVIDENCE_BINDING_MISMATCH")
+    return {"evidenceId": evidence_id, "evidenceDigest": _hashlib.sha256(CC_EVIDENCE_DOMAIN + signed).hexdigest(),
+            "challengeId": challenge["challengeId"], "actionDigest": digest,
+            "facts": {"verifier": "core-api-owner-proof", "environment": registration["environment"],
+                      "credentialRecordId": record, "signerUse": "HOST"}}
+
+
+class _CCHostCommitAuthority:
+    """The apply authority for the First Memory host's commit: the owner proof is verified here; the signer-side single
+    use is the host's (it RESERVEd before calling, and CONFIRMs or ABANDONs after the answer)."""
+
+    def verify(self, wire, approval):
+        return _cc_owner_proof(wire, approval)
+
+    def reserve(self, verified, proposal_id):
+        return None
+
+    def confirm(self, verified, proposal_id, correction_id, revision):
+        return False
+
+    def abandon(self, verified, proposal_id):
+        return None
+
+
+_CC_HOST_COMMIT = _CCHostCommitAuthority()
+
+
 @app.post("/os/world/corrections/apply")
 def post_world_correction_apply(payload: dict = _Body(default=None), x_lilith_os_write: str = _Header(default=None)):
     """Apply one PENDING proposal with the owner's signer evidence over its frozen action (ADR-0017 D-12). No agent
-    applies (D-13): a scoped client credential is refused, whatever its scope."""
+    applies (D-13): a scoped client credential is refused, except the First Memory host's commit credential, which
+    still needs the owner's own proof over this proposal (above)."""
     _require_write_auth(x_lilith_os_write)
-    if _request_client.get()[0] is not None:
+    client = _request_client.get()[0]
+    if client is not None and _client_scope(client) != CC_COMMIT_SCOPE:
         raise HTTPException(status_code=403, detail="CORRECTION_APPROVAL_NOT_AGENT")
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
     pid, approval = payload.get("proposal_id"), payload.get("approval")
     if not (isinstance(pid, str) and _CC_PROPOSAL_ID.fullmatch(pid)) or not isinstance(approval, dict):
         raise HTTPException(status_code=400, detail="proposal_id and approval are required")
-    authority = _cc_authority
+    authority = _CC_HOST_COMMIT if client is not None else _cc_authority
     if authority is None:
         raise HTTPException(status_code=503, detail="CORRECTION_AUTHORITY_UNAVAILABLE")
     if not Path(DB).is_file():

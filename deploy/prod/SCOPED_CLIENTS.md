@@ -15,7 +15,8 @@ uses. It also adds a way to observe who still relies on loopback trust before an
 |---|---|---|---|
 | `router-read` | `LILITH_OS_ROUTER_READ_TOKEN` | router modules in the Hermes gateway (world context, goals appraisal, commitments, timeline, social preferences) | `GET /os/world`, `/os/world/{key}`, `/os/tasks`, `/os/drafts`, `/os/goals`, `/os/goals/focus`, `/career/applications`, `/os/owner-memory` |
 | `hermes-goals` | `LILITH_OS_HERMES_GOALS_TOKEN` | `commitment_sync.py` (Hermes cron) | `GET /os/goals`, `POST /os/goals`, `POST /os/goals/{goal_id}/transition` |
-| `owner-memory-propose` | `LILITH_OS_OWNER_MEMORY_TOKEN` | `owner_memory_review.py`, `owner_memory_sync.py`, the Hermes CLI approval (`write_approval_commands.py`) | `GET`/`POST /os/owner-memory`, `GET`/`POST /os/learning-events`, `GET /os/goals` |
+| `owner-memory-propose` | `LILITH_OS_OWNER_MEMORY_TOKEN` | `owner_memory_review.py`, `owner_memory_sync.py`, the Hermes CLI approval (`write_approval_commands.py`) | `GET`/`POST /os/owner-memory`, `GET`/`POST /os/learning-events`, `GET /os/goals`; propose and review career corrections (`POST /os/world/corrections/proposals`, `GET /os/world/corrections/review`) |
+| `owner-correction-commit` | `LILITH_OS_OWNER_CORRECTION_TOKEN` (the host reads it from `/etc/lilith-first-memory-dev/correction-client.json`) | the First Memory host's `career-correction` form only | `GET /os/world/corrections/proposals/{proposal_id}`, `POST /os/world/corrections/apply`. The credential alone authorizes nothing: the apply also verifies the owner's own WebAuthn proof over that exact proposal against the root-installed owner registration (`LILITH_OS_OWNER_REGISTRATION`) |
 
 The career scopes (intake, resolver, notify) and learning-read keep their own headers and are unaffected.
 

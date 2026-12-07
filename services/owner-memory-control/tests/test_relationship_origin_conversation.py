@@ -304,7 +304,8 @@ class RelationshipOriginConversationTests(unittest.TestCase):
                 SIGNER_WIRE.parse_issue_request({**base, "action": bad})
             self.assertEqual(caught.exception.code, "INVALID_ACTION")
         cli = (ROOT / "services/authority-dev/lilith_authority_root/cli.py").read_text(encoding="utf-8")
-        self.assertIn('\nFIRST_MEMORY_FORMS = ("remember", "recall")\n', cli)   # the root bridge is unchanged (POSIX)
+        # the origin needs no bridge form of its own (the later `career-correction` form is Cognitive Integrity's)
+        self.assertIn('\nFIRST_MEMORY_FORMS = ("remember", "recall", "career-correction")', cli)
         self.assertNotIn(MA.CANONICAL_MEMORY_FIRST_INTERACTION_CREATE, CONFIG.ALLOWED_CAPABILITIES)
         import release_file_set as RFS
         self.assertEqual(RFS.SHARED_HASHES["services/core-api/lilith_memory/canonical_contracts.py"],
