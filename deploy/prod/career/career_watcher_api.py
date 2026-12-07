@@ -6,8 +6,10 @@ Differences from career_watcher.py:
     them afterwards, in a second connection), so this script no longer audits;
   * after a Discord message is sent, the notification is marked sent through POST /career/intake/notified, by the
     exact audit id, instead of updating "the latest audit row for that application" directly.
-The Discord text and the entity-resolver step are unchanged. entity_resolver.py still opens the database itself: it is
-the remaining direct career writer and moves to the API in a follow-up (A2b) before the database changes owner (A4).
+  * the entity-resolver step runs entity_resolver_api.py (Phase A2b), which decides exactly as entity_resolver.py did
+    but reads and merges through the Core API with its own credential, so the watcher no longer runs any database
+    writer.
+The Discord text is unchanged.
 """
 from __future__ import annotations
 
@@ -24,9 +26,8 @@ sys.path.insert(0, str(HERE))
 from career_intake_client import CareerIntakeClient  # noqa: E402
 
 HOME = Path.home()
-CAREER_DIR = Path(os.environ.get("LILITH_CAREER_EXTRACTOR_DIR", HOME / ".hermes/lilith-os/apps/career"))
 INGEST = HERE / "career_ingest_api.py"
-RESOLVER = CAREER_DIR / "entity_resolver.py"
+RESOLVER = HERE / "entity_resolver_api.py"
 PRODUCTIVITY = HOME / ".hermes/automation/productivity"
 
 
@@ -83,7 +84,7 @@ def main():
     print(f"CAREER NOTIFY stage_changes={len(changes)} discord_sent={sent}")
     if get_metric(output, "career") > 0:
         print(f"CAREER CHANGED new_career={get_metric(output, 'career')} resolver=run")
-        run([RESOLVER, "--apply"])
+        run([RESOLVER])  # dry run: automatic merging stays off until World Model identity supersession exists
     else:
         print("CAREER UNCHANGED resolver=skipped model_calls=0")
     print(datetime.now(timezone.utc).isoformat(), "CAREER WATCH OK")
