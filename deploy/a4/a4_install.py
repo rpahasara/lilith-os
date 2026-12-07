@@ -41,6 +41,7 @@ from pathlib import Path
 IDENTITIES = ("lilith-core", "lilith-career", "lilith-learning")
 OPT = Path(os.environ.get("A4_OPT_ROOT", "/opt"))
 CREDSTORE = Path(os.environ.get("A4_CREDSTORE", "/etc/credstore"))
+BACKUP_DIRS = (Path("/var/backups/lilith-core"), Path("/etc/lilith-backup"), Path("/etc/lilith-backup/gnupg"))
 # Installed modules that are not in the repository and that an identity imports. Copied from the running install
 # (reviewed first) into the release, so nothing is ever imported from the agent's home.
 MODULES = {"lilith-core": ("core-api", ("redact_sensitive.py",)),
@@ -251,8 +252,14 @@ def units(src: Path, dest: Path) -> dict:
             os.chown(out, 0, 0)
             os.chmod(out, 0o644)
             installed.append(rel.as_posix())
+    # ProtectSystem=strict units fail namespace setup when a ReadWritePaths= target is missing: create the backup
+    # directory (root-only) with the units that write to it.
+    for d in BACKUP_DIRS:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chown(d, 0, 0)
+        os.chmod(d, 0o700)
     _run("systemctl", "daemon-reload")
-    return {"installed": installed}
+    return {"installed": installed, "directories": [str(d) for d in BACKUP_DIRS]}
 
 
 def main(argv=None) -> int:

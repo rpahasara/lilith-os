@@ -411,8 +411,9 @@ def checks_auth(creds, since):
     routes = {(r["method"], r["route"], r["client_tag"]) for r in recs}
     leaked = [k for k, v in creds.items() if v in log]
     check("A02", "observe mode: loopback still served, would-fail recorded by route template",
-          s1 == 200 and s2 == 200 and ("GET", "/os/goals", "a4acc-probe") in routes
-          and ("GET", "/os/world/{key}", "a4acc-probe") in routes, sorted(routes)[:4])
+          # served = not refused: a world key the synthetic database does not hold answers 404 after auth passes
+          s1 == 200 and s2 not in (401, 403) and ("GET", "/os/goals", "a4acc-probe") in routes
+          and ("GET", "/os/world/{key}", "a4acc-probe") in routes, {"status": [s1, s2], "routes": sorted(routes)[:4]})
     check("A03", "observe records and the API journal hold no credential value", not leaked and "synthetic" not in
           json.dumps(recs), leaked)
 
@@ -607,7 +608,7 @@ def checks_backup(tree: Path, creds) -> None:
     gh = Path("/etc/lilith-backup/gnupg")
     owner_home = WORK / "owner-offline-gnupg"   # stands for the owner's offline machine
     for d in (gh, owner_home):
-        d.mkdir(mode=0o700, parents=True)
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)   # gh: created by a4_install units
     os.chmod("/etc/lilith-backup", 0o700)
 
     def gen(home, uid):
