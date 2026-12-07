@@ -664,14 +664,16 @@ def recover_correction(parts: CorrectionPartsV1, client: CoreApiClientV1) -> dic
         return {"status": "RECOVERED", "proposalId": pid, "signerUse": "CONSUMED",
                 "correctionId": applied["correction_id"]}
     result = parts.uses.abandon(evidence_id=evidence_id, proposal_ref_id=pid)
+    state = "ABANDONED"
     if result.status != "ABANDONED":
         if str(result.reason).startswith("SIGNER_UNREACHABLE"):
             return {"status": "UNRESOLVED", "proposalId": pid, "reason": "SIGNER_UNREACHABLE"}
         use = parts.uses.lookup(evidence_id)              # refused: never reserved, or already final
         if use is not None and use.get("state") not in FINAL_USES:
             return {"status": "UNRESOLVED", "proposalId": pid, "reason": "SIGNER_ABANDON_REFUSED"}
+        state = "NOT_RESERVED" if use is None else use["state"]
     parts.journal.clear()
-    return {"status": "RECOVERED", "proposalId": pid, "signerUse": "ABANDONED" if use is None else use["state"]}
+    return {"status": "RECOVERED", "proposalId": pid, "signerUse": state}
 
 
 def career_correction(host: FirstMemoryDevHostV1, proposal_id: str, client: CoreApiClientV1,
