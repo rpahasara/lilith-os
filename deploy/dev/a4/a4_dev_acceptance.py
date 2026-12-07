@@ -82,7 +82,7 @@ def as_user(user, code, env=None, timeout=120):
     """Run python code as user (no secrets in argv: values come through env when needed)."""
     base = {"PATH": "/usr/bin:/bin", "HOME": str(HOME) if user == "lilith" else "/nonexistent"}
     base.update(env or {})
-    return subprocess.run(["runuser", "-u", user, "--", "/usr/bin/python3", "-I", "-c", code], capture_output=True,
+    return subprocess.run(["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/python3", "-I", "-c", code], capture_output=True,
                           text=True, env=base, timeout=timeout)
 
 
