@@ -544,7 +544,7 @@ class CoreApiClientV1:
     def proposal(self, proposal_id: str) -> tuple[int, Any]:
         return self._call("GET", "/os/world/corrections/proposals/" + proposal_id)
 
-    def apply(self, proposal_id: str, approval: Mapping[str, Any]) -> tuple[int, Any]:
+    def commit(self, proposal_id: str, approval: Mapping[str, Any]) -> tuple[int, Any]:
         return self._call("POST", "/os/world/corrections/apply", {"proposal_id": proposal_id, "approval": approval})
 
 
@@ -708,7 +708,7 @@ def career_correction(host: FirstMemoryDevHostV1, proposal_id: str, client: Core
         settled = recover_correction(parts, client)
         return {**done, "status": "REFUSED", "reason": exc.code, "release": settled and settled["status"]}
     try:
-        status, body = client.apply(proposal_id, approval)
+        status, body = client.commit(proposal_id, approval)
     except OSError:                                             # unknown outcome: the next turn resolves it
         return {**done, "status": "INTERRUPTED", "reason": "CORE_API_UNREACHABLE"}
     if status == 200 and isinstance(body, Mapping) and body.get("proposal_id") == proposal_id:

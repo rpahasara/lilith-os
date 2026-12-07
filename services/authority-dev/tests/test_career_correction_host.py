@@ -71,7 +71,7 @@ class InProcessCoreApi:
             return app.get_world_correction_proposal(proposal_id)
         return self._context(self.GET, get)
 
-    def apply(self, proposal_id, approval):
+    def commit(self, proposal_id, approval):
         if self.lose == "before":
             raise OSError("TEST_ONLY connection lost before the request")
         result = self._context(self.POST, lambda: app.post_world_correction_apply(
@@ -122,7 +122,7 @@ class CareerCorrectionHostTests(unittest.TestCase):
         return [r[0] for r in self.rows("SELECT evidence_id FROM world_correction")]
 
     def as_commit(self, proposal, approval, credential=COMMIT_TOKEN):
-        return InProcessCoreApi(credential).apply(proposal["proposal_id"], approval)
+        return InProcessCoreApi(credential).commit(proposal["proposal_id"], approval)
 
     # ---- the turn ----------------------------------------------------------------------------------------------
     def test_the_owner_approves_one_correction_through_the_host(self):
@@ -219,11 +219,11 @@ class CareerCorrectionHostTests(unittest.TestCase):
         case = self
 
         class MovesTheRevision(InProcessCoreApi):
-            def apply(self, proposal_id, approval):
+            def commit(self, proposal_id, approval):
                 if proposal_id == p4["proposal_id"]:              # another approval lands first
                     other, _ = case.approve(p3)
                     case.assertEqual(case.as_commit(p3, other)[0], 200)
-                return InProcessCoreApi.apply(self, proposal_id, approval)
+                return InProcessCoreApi.commit(self, proposal_id, approval)
 
         result = self.correct(p4, client=MovesTheRevision())
         self.assertEqual((result["status"], result["reason"], result["release"]),
