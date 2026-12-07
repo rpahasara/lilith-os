@@ -260,6 +260,11 @@ FIRST_MEMORY_PYTHON = P.CURRENT_RELEASE + "/venv/bin/python"
 FIRST_MEMORY_USER = "lilith"
 FIRST_MEMORY_FORMS = ("remember", "recall", "career-correction")   # the last: an owner-approved career correction
 BRIDGE_FD = 3
+# career-correction only: the Core API commit credential, root-only on disk, handed to the launched host on this fd.
+CORRECTION_FORM = "career-correction"
+CORRECTION_CLIENT = "/etc/lilith-first-memory-dev/correction-client.json"
+CORRECTION_CLIENT_FD = 4
+CORRECTION_CLIENT_MAX = 4096
 BRIDGE_MAX_REQUESTS = 64
 BRIDGE_OPERATIONS = frozenset({AP.ISSUE_OWNER_EVIDENCE}) | AP.USE_OPERATIONS
 _SESSION = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
@@ -370,21 +375,47 @@ def drop_privileges(user: str) -> tuple[int, int]:
     raise Refused("PRIVILEGE_DROP_REVERSIBLE")
 
 
+def read_correction_client(path: str = CORRECTION_CLIENT, *, owner_uid: int = 0) -> bytes:
+    """The career-correction commit credential file, read by root only: a regular file owned by root with no group or
+    other access. Root hands it to the one host it launches (fd 4), so only the host that verifies and RESERVEs the
+    signer's evidence can commit a correction (ADR-0017 D-12). `owner_uid` is a TEST seam."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Refused("CORRECTION_CLIENT_UNAVAILABLE")
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != owner_uid or meta.st_mode & 0o077 \
+                or meta.st_size > CORRECTION_CLIENT_MAX:
+            raise Refused("CORRECTION_CLIENT_UNTRUSTED")
+        return os.read(fd, CORRECTION_CLIENT_MAX + 1)
+    finally:
+        os.close(fd)
+
+
 def run_first_memory(form: str, session: str, *, tree: str = FIRST_MEMORY_TREE, entry: str = FIRST_MEMORY_ENTRY,
                      python: str = FIRST_MEMORY_PYTHON, user: str = FIRST_MEMORY_USER,
                      hold_snapshot: Callable[[], dict[str, Any]] | None = None,
                      exchange: Callable[[bytes], dict[str, Any]] | None = None,
                      operations: frozenset = BRIDGE_OPERATIONS, host_input: bytes | None = None,
-                     output_limit: int = 64 * 1024) -> dict[str, Any]:
+                     output_limit: int = 64 * 1024, correction_client: str = CORRECTION_CLIENT,
+                     correction_owner_uid: int = 0) -> dict[str, Any]:
     """Fork the host as `user` (permanently) and serve its bridge. With `host_input`, the host's stdin is exactly
-    those bytes and its stdout (at most `output_limit` bytes) is returned as `hostOutput` instead of inherited. Keyword
-    arguments are TEST seams and the context form's settings; the CLI form passes none."""
+    those bytes and its stdout (at most `output_limit` bytes) is returned as `hostOutput` instead of inherited. The
+    career-correction form also gets the root-only commit credential on fd 4. Keyword arguments are TEST seams and the
+    context form's settings; the CLI form passes none."""
     if form not in FIRST_MEMORY_FORMS:
         raise Refused("USAGE")
     _arg(_SESSION, session, "SESSION_INVALID")
     failures = trusted_tree_failures(tree)
     if failures or not Path(entry).is_relative_to(tree):
         raise Refused("FIRST_MEMORY_HOST_UNTRUSTED:" + ",".join(failures[:4]))
+    secret_read = None
+    if form == CORRECTION_FORM:
+        secret = read_correction_client(correction_client, owner_uid=correction_owner_uid)
+        secret_read, secret_write = os.pipe()
+        os.write(secret_write, secret)                            # small and bounded: fits the pipe buffer
+        os.close(secret_write)
     if hold_snapshot is None:
         hold_snapshot = lambda: dict(HoldStoreV1(environment=ENVIRONMENT).observe().snapshot)  # noqa: E731
     if exchange is None:
@@ -402,7 +433,12 @@ def run_first_memory(form: str, session: str, *, tree: str = FIRST_MEMORY_TREE, 
                 os.dup2(out_w, 1)
                 for fd in (in_r, in_w, out_r, out_w):
                     os.close(fd)
+            if secret_read is not None:
+                import fcntl
+                secret_read = fcntl.fcntl(secret_read, fcntl.F_DUPFD_CLOEXEC, 10)   # clear of fds 3 and 4
             os.dup2(child.fileno(), BRIDGE_FD, inheritable=True)
+            if secret_read is not None:
+                os.dup2(secret_read, CORRECTION_CLIENT_FD, inheritable=True)
             os.chdir("/")
             drop_privileges(user)
             os.execve(python, [python, "-I", "-B", entry, form, session], dict(FIXED_ENV))
@@ -410,6 +446,8 @@ def run_first_memory(form: str, session: str, *, tree: str = FIRST_MEMORY_TREE, 
             pass
         os._exit(127)
     child.close()
+    if secret_read is not None:
+        os.close(secret_read)
     output = b""
     try:
         if pipes is not None:

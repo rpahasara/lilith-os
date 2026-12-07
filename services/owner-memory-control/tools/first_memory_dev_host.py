@@ -48,7 +48,6 @@ import json
 import os
 import re
 import socket
-import stat
 import struct
 import sys
 import urllib.error
@@ -116,8 +115,7 @@ class HostPathsV1:
     canonical_config: Path = Path("/etc/lilith-first-memory-dev/canonical-config.json")
     host_root: Path = Path("/")          # where /etc/lilith-authority-dev and /etc/lilith-owner-proof-dev live
     host_owner_uid: int = 0
-    # career corrections: the root-installed Core API connection (loopback URL + commit credential) and the journal
-    correction_client: Path = Path("/etc/lilith-first-memory-dev/correction-client.json")
+    # career corrections: the pending signer-use journal (the Core API connection arrives from root on fd 4)
     correction_journal: Path = DRILL / "career-correction.journal.json"
 
 
@@ -504,14 +502,19 @@ def recall(host: FirstMemoryDevHostV1, session: str, text: str) -> dict[str, Any
 # ------------------------------------------------------------------------------------ career corrections ---
 # ADR-0017 D-12..D-15 on the existing chain: the owner's WebAuthn proof over the V2 challenge for exactly one stored
 # proposal -> the K-ROOT signer's evidence (ISSUE) -> full verification here -> RESERVE on the signer ledger -> the
-# Core API commit (which verifies the owner's proof itself, then applies atomically against the proposal's base
-# revision) -> CONFIRM, or ABANDON when nothing was committed. The journal is written before the RESERVE and cleared
-# only once the signer use is final, so an interrupted turn is resolved by the next one from the Core API's record.
+# Core API commit (which also checks the owner's proof, then applies atomically against the proposal's base revision)
+# -> CONFIRM, or ABANDON when nothing was committed. The signer stays the only approval authority: the commit
+# credential is root-only on disk and reaches only this host, from the root bridge, on fd 4. The journal is written
+# before the RESERVE and cleared only once the signer use is final. An interrupted turn is resolved by the next one
+# through the Core API's fence: under the commit's own write lock the evidence is either already committed (CONFIRM)
+# or fenced so that no commit still in flight can land (ABANDON).
 
 CORRECTION_FORM = "career-correction"
 CORRECTION_PROPOSAL = re.compile(r"wcp\.[0-9a-f]{24}\Z")                       # app._CC_PROPOSAL_ID
 CORRECTION_CLIENT_FIELDS = frozenset({"schemaVersion", "coreApiUrl", "credential"})
 CORRECTION_CLIENT_TAG = "first-memory-host"
+CORRECTION_CLIENT_FD = 4                                                        # cli.CORRECTION_CLIENT_FD
+CORRECTION_CLIENT_MAX = 4096
 _LOOPBACK_URL = re.compile(r"http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}\Z")
 JOURNAL_FIELDS = frozenset({"schemaVersion", "proposalId", "evidenceId", "evidenceDigest", "challengeId",
                             "actionDigest"})
@@ -519,8 +522,7 @@ FINAL_USES = frozenset({"CONSUMED", "ABANDONED", "QUARANTINED_BY_RECOVERY"})
 
 
 class CoreApiClientV1:
-    """The host's one Core API connection: loopback only, the `owner-correction-commit` credential, two routes. The
-    credential cannot authorize a correction by itself: the Core API also verifies the owner's proof."""
+    """The host's one Core API connection: loopback only, the `owner-correction-commit` credential, three routes."""
 
     def __init__(self, url: str, credential: str, *, timeout: float = 30.0):
         self._url, self._credential, self._timeout = url, credential, timeout
@@ -547,17 +549,28 @@ class CoreApiClientV1:
     def commit(self, proposal_id: str, approval: Mapping[str, Any]) -> tuple[int, Any]:
         return self._call("POST", "/os/world/corrections/apply", {"proposal_id": proposal_id, "approval": approval})
 
+    def fence(self, proposal_id: str, evidence_id: str) -> tuple[int, Any]:
+        return self._call("POST", "/os/world/corrections/fence", {"proposal_id": proposal_id,
+                                                                   "evidence_id": evidence_id})
 
-def read_correction_client(paths: HostPathsV1) -> CoreApiClientV1:
-    """The root-installed connection file (`root:lilith 0640`): owned by the host owner, no group write and no access
-    for others; a loopback URL and a credential of at least 32 characters."""
-    path = Path(paths.correction_client)
+
+def correction_client_from_fd(fd: int = CORRECTION_CLIENT_FD) -> CoreApiClientV1:
+    """The connection the root bridge hands this host on fd 4 (the root-only file's bytes); the fd is closed here."""
     try:
-        meta = os.lstat(path)
-        document = json.loads(path.read_bytes()) if stat.S_ISREG(meta.st_mode) else None
-    except (OSError, ValueError):
+        with os.fdopen(fd, "rb", closefd=True) as stream:
+            raw = stream.read(CORRECTION_CLIENT_MAX + 1)
+    except OSError:
         raise HostRefused("CORRECTION_CLIENT_UNAVAILABLE")
-    _need(meta.st_uid == paths.host_owner_uid and not meta.st_mode & 0o027 and isinstance(document, dict)
+    return parse_correction_client(raw)
+
+
+def parse_correction_client(raw: bytes) -> CoreApiClientV1:
+    """A loopback URL and a credential of at least 32 characters, nothing else."""
+    try:
+        document = json.loads(raw) if len(raw) <= CORRECTION_CLIENT_MAX else None
+    except ValueError:
+        document = None
+    _need(isinstance(document, dict)
           and set(document) == CORRECTION_CLIENT_FIELDS and document["schemaVersion"] == 1
           and isinstance(document["coreApiUrl"], str) and bool(_LOOPBACK_URL.match(document["coreApiUrl"]))
           and isinstance(document["credential"], str) and len(document["credential"]) >= 32,
@@ -623,9 +636,9 @@ class CorrectionPartsV1:
 
 
 def recover_correction(parts: CorrectionPartsV1, client: CoreApiClientV1) -> dict[str, Any] | None:
-    """Resolve the journalled signer use, if any, from the Core API's own record: committed with this evidence ->
-    CONFIRM; not committed -> ABANDON. None when nothing is pending; UNRESOLVED (journal kept) when the Core API or
-    the signer cannot answer yet."""
+    """Resolve the journalled signer use, if any, through the Core API's fence (the commit's own write lock):
+    committed with this evidence -> CONFIRM; otherwise fenced, so it can never commit -> ABANDON. None when nothing is
+    pending; UNRESOLVED (journal kept) when the Core API or the signer cannot answer yet."""
     record = parts.journal.read()
     if record is None:
         return None
@@ -635,13 +648,14 @@ def recover_correction(parts: CorrectionPartsV1, client: CoreApiClientV1) -> dic
         parts.journal.clear()
         return {"status": "RECOVERED", "proposalId": pid, "signerUse": use["state"]}
     try:
-        status, proposal = client.proposal(pid)
+        status, fenced = client.fence(pid, evidence_id)
     except OSError:
-        status, proposal = 0, None
-    if status != 200 or not isinstance(proposal, Mapping):
+        status, fenced = 0, None
+    if status != 200 or not isinstance(fenced, Mapping) or fenced.get("evidence_id") != evidence_id \
+            or fenced.get("state") not in ("APPLIED", "FENCED"):
         return {"status": "UNRESOLVED", "proposalId": pid, "reason": "CORE_API_UNAVAILABLE"}
-    applied = proposal.get("applied")
-    if isinstance(applied, Mapping) and applied.get("evidence_id") == evidence_id:
+    if fenced["state"] == "APPLIED":
+        applied = fenced
         result = parts.uses.confirm(evidence_id=evidence_id, proposal_ref_id=pid,
                                     admission_id=applied["correction_id"], revision_id="wcr.%d" % applied["revision"])
         if result.status != "CONSUMED":
@@ -744,7 +758,7 @@ def main(argv: list[str]) -> int:
             return json.loads(sys.stdin.readline())
 
         if argv[0] == CORRECTION_FORM:
-            emit(career_correction(host, argv[1], read_correction_client(paths), owner_assertion))
+            emit(career_correction(host, argv[1], correction_client_from_fd(), owner_assertion))
             return 0
         text = sys.stdin.readline().rstrip("\n")
         if argv[0] == "recall":

@@ -14,14 +14,19 @@ Proved here:
   * the exact proposal is bound (the challenge names its id, action digest and base revision) and single use holds
     (a second turn refuses, a re-delivered approval replays without a second effect);
   * the revision check: an approval for a proposal whose base revision moved is refused and its evidence released;
-  * recovery: a turn interrupted after the RESERVE (before or after the commit) is resolved by the next turn from the
-    Core API's record (ABANDON or CONFIRM), and nothing new starts while it cannot be resolved.
+  * recovery: a turn interrupted after the RESERVE (before or after the commit) is resolved by the next turn through
+    the Core API's fence (ABANDON or CONFIRM), and nothing new starts while it cannot be resolved;
+  * recovery against a commit still in flight: a delayed commit that has not taken the write lock can never land once
+    the evidence is fenced and ABANDONed; a commit holding the lock makes the fence wait, so the evidence is CONFIRMed,
+    never ABANDONed while committed;
+  * the commit credential reaches the host only from root, on fd 4, and only the host's scope may fence.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import threading
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -44,6 +49,7 @@ class InProcessCoreApi:
 
     GET = ("GET", "/os/world/corrections/proposals/{proposal_id}")
     POST = ("POST", "/os/world/corrections/apply")
+    FENCE = ("POST", "/os/world/corrections/fence")
 
     def __init__(self, credential=COMMIT_TOKEN):
         self.credential, self.lose, self.down = credential, None, False
@@ -79,6 +85,39 @@ class InProcessCoreApi:
         if self.lose == "after":
             raise OSError("TEST_ONLY connection lost after the commit")
         return result
+
+    def fence(self, proposal_id, evidence_id):
+        if self.down:
+            raise OSError("TEST_ONLY Core API down")
+        return self._context(self.FENCE, lambda: app.post_world_correction_fence(
+            {"proposal_id": proposal_id, "evidence_id": evidence_id}, x_lilith_os_write=None))
+
+
+class DelayedCommit(InProcessCoreApi):
+    """The commit request leaves, the Core API holds it at `point` (a fault point in the apply handler), and the host's
+    connection gives up: the commit is still in flight when the host next recovers. `release()` lets it continue."""
+
+    def __init__(self, point):
+        super().__init__()
+        self.point, self.reached, self.go, self.outcome = point, threading.Event(), threading.Event(), []
+        self.thread = None
+
+    def gate(self, point):
+        if point == self.point and threading.current_thread() is self.thread:
+            self.reached.set()
+            assert self.go.wait(20), "TEST_ONLY gate never released"
+
+    def commit(self, proposal_id, approval):
+        self.thread = threading.Thread(target=lambda: self.outcome.append(
+            InProcessCoreApi.commit(self, proposal_id, approval)), daemon=True)
+        self.thread.start()
+        assert self.reached.wait(20), "TEST_ONLY commit never reached " + self.point
+        raise OSError("TEST_ONLY the host's connection gave up; the commit is still in flight")
+
+    def release(self):
+        self.go.set()
+        self.thread.join(20)
+        return self.outcome[0]
 
 
 @unittest.skipUnless(X.POSIX and CT is not None, "ownership and modes are POSIX; the Core API needs its requirements")
@@ -274,31 +313,101 @@ class CareerCorrectionHostTests(unittest.TestCase):
         self.assertIsNone(HOST.recover_correction(self.host().correction(), self.client))
         self.assertNotIn("Synthetic Test Org B", self.visible_companies())
 
-    # ---- the connection file and the bridge form -----------------------------------------------------------
-    def test_the_connection_file_is_root_installed_loopback_and_private(self):
-        path = Path(self.tmp.name) / "correction-client.json"
+    # ---- recovery against a commit still in flight -----------------------------------------------------------
+    def interrupted(self, point):
+        """One approval whose commit is held at `point` while the host's turn ends INTERRUPTED."""
+        apps = self.fixture()
+        proposal = self.propose("retract", [{"kind": "application", "ref": apps["Synthetic Test Org B"]}])
+        client = DelayedCommit(point)
+        patch = mock.patch.object(app, "_cc_fault", client.gate)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(client.go.set)
+        self.assertEqual(self.correct(proposal, client=client)["status"], "INTERRUPTED")
+        pending = json.loads(self.journal.read_bytes())
+        self.assertEqual(self.use_status({"evidence": {"evidenceId": pending["evidenceId"]}}), "RESERVED")
+        return client, pending
 
-        def read(document, mode=0o640):
-            path.write_text(json.dumps(document), encoding="utf-8")
-            os.chmod(path, mode)
+    def test_a_delayed_commit_cannot_land_after_recovery_abandons_its_evidence(self):
+        client, pending = self.interrupted("before_lock")         # verified and reserved, the write lock not yet taken
+        recovered = HOST.recover_correction(self.host().correction(), self.client)
+        self.assertEqual((recovered["status"], recovered["signerUse"]), ("RECOVERED", "ABANDONED"))
+        self.assertEqual(self.use_status({"evidence": {"evidenceId": pending["evidenceId"]}}), "ABANDONED")
+        self.assertEqual(client.release(), (409, {"detail": "EVIDENCE_FENCED"}))   # the late commit is refused
+        self.assertEqual(self.evidence_ids(), [])
+        self.assertIn("Synthetic Test Org B", self.visible_companies())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual([op for op in self.journal_ops() if op in ("RESERVE", "CONFIRM", "ABANDON")],
+                         ["RESERVE", "ABANDON"])
+        # the fence is final: the same evidence never commits, whoever delivers it
+        self.assertEqual(self.client.fence(pending["proposalId"], pending["evidenceId"])[1]["state"], "FENCED")
+
+    def test_a_commit_holding_the_lock_makes_recovery_wait_and_confirm(self):
+        client, pending = self.interrupted("after_correction_row")   # inside the write lock, not yet committed
+        asked = []
+
+        class FenceWhileHeld(InProcessCoreApi):
+            def fence(self, proposal_id, evidence_id):
+                asked.append(evidence_id)                         # the commit is released only once the fence is asked
+                threading.Timer(0.5, client.go.set).start()
+                return InProcessCoreApi.fence(self, proposal_id, evidence_id)
+
+        recovered = HOST.recover_correction(self.host().correction(), FenceWhileHeld())
+        self.assertEqual(asked, [pending["evidenceId"]])
+        self.assertEqual((recovered["status"], recovered["signerUse"]), ("RECOVERED", "CONSUMED"))
+        status, body = client.release()
+        self.assertEqual((status, body["correction_id"]), (200, recovered["correctionId"]))
+        self.assertEqual(self.evidence_ids(), [pending["evidenceId"]])
+        self.assertEqual(self.use_status({"evidence": {"evidenceId": pending["evidenceId"]}}), "CONSUMED")
+        self.assertEqual([op for op in self.journal_ops() if op in ("RESERVE", "CONFIRM", "ABANDON")],
+                         ["RESERVE", "CONFIRM"])                  # never ABANDONed while committed
+        self.assertNotIn("Synthetic Test Org B", self.visible_companies())
+        self.assertFalse(self.journal.exists())
+
+    def test_only_the_host_scope_may_fence(self):
+        apps = self.fixture()
+        proposal = self.propose("retract", [{"kind": "application", "ref": apps["Synthetic Test Org B"]}])
+        for name, credential, status in (("an agent's scope", CT.OWNER_TOKEN, 403),
+                                         ("an unknown credential", "x" * 40, 401)):
+            with self.subTest(name):
+                got = InProcessCoreApi(credential).fence(proposal["proposal_id"], "aev.synthetic")
+                self.assertEqual(got[0], status)
+        with self.subTest("the owner's write token (no client)"):
+            with mock.patch.object(app, "_write_auth_state", lambda: "open-acknowledged"):
+                self.assertEqual(self.code(lambda: app.post_world_correction_fence(
+                    {"proposal_id": proposal["proposal_id"], "evidence_id": "aev.synthetic"}, x_lilith_os_write=None)),
+                    (403, "CORRECTION_FENCE_HOST_ONLY"))
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM world_correction_fence")[0][0], 0)
+
+    # ---- the connection (root-only, delivered on fd 4) and the bridge form -------------------------------------
+    def test_the_connection_is_loopback_and_arrives_on_its_descriptor(self):
+        good = {"schemaVersion": 1, "coreApiUrl": "http://127.0.0.1:8000", "credential": COMMIT_TOKEN}
+
+        def parse(document):
             try:
-                return HOST.read_correction_client(self.paths(correction_client=path))
+                return HOST.parse_correction_client(json.dumps(document).encode())
             except HOST.HostRefused as exc:
                 return exc.code
 
-        good = {"schemaVersion": 1, "coreApiUrl": "http://127.0.0.1:8000", "credential": COMMIT_TOKEN}
-        self.assertIsInstance(read(good), HOST.CoreApiClientV1)
-        for name, document, mode in (("group-writable", good, 0o660), ("world-readable", good, 0o644),
-                                     ("a remote URL", dict(good, coreApiUrl="http://192.0.2.1:8000"), 0o640),
-                                     ("https elsewhere", dict(good, coreApiUrl="https://example.test"), 0o640),
-                                     ("a short credential", dict(good, credential="short"), 0o640),
-                                     ("an extra field", dict(good, extra=1), 0o640)):
+        self.assertIsInstance(parse(good), HOST.CoreApiClientV1)
+        for name, document in (("a remote URL", dict(good, coreApiUrl="http://192.0.2.1:8000")),
+                               ("https elsewhere", dict(good, coreApiUrl="https://example.test")),
+                               ("a short credential", dict(good, credential="short")),
+                               ("an extra field", dict(good, extra=1)), ("not an object", [good])):
             with self.subTest(name):
-                self.assertEqual(read(document, mode), "CORRECTION_CLIENT_INVALID")
-        path.unlink()
-        with self.assertRaises(HOST.HostRefused) as caught:
-            HOST.read_correction_client(self.paths(correction_client=path))
+                self.assertEqual(parse(document), "CORRECTION_CLIENT_INVALID")
+        with self.subTest("oversized"):
+            self.assertEqual(parse(dict(good, credential="c" * 5000)), "CORRECTION_CLIENT_INVALID")
+        read, write = os.pipe()
+        os.write(write, json.dumps(good).encode())
+        os.close(write)
+        self.assertIsInstance(HOST.correction_client_from_fd(read), HOST.CoreApiClientV1)
+        with self.assertRaises(OSError):
+            os.fstat(read)                                      # consumed and closed
+        with self.assertRaises(HOST.HostRefused) as caught:     # no descriptor: nothing to commit with
+            HOST.correction_client_from_fd(read)
         self.assertEqual(caught.exception.code, "CORRECTION_CLIENT_UNAVAILABLE")
+        self.assertFalse(hasattr(HOST.HostPathsV1(), "correction_client"))     # no file path the host could read
 
     def test_the_bridge_and_the_host_name_the_one_new_form(self):
         self.assertEqual(V.ROOT_CLI.FIRST_MEMORY_FORMS, ("remember", "recall", HOST.CORRECTION_FORM))

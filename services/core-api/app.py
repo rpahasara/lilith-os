@@ -1658,6 +1658,7 @@ CLIENT_SCOPES = {
     # nothing: the apply route also verifies the owner's own WebAuthn proof over that exact proposal (CAREER CORRECTIONS)
     "owner-correction-commit": ("LILITH_OS_OWNER_CORRECTION_TOKEN", frozenset({
         ("GET", "/os/world/corrections/proposals/{proposal_id}"), ("POST", "/os/world/corrections/apply"),
+        ("POST", "/os/world/corrections/fence"),
     })),
 }
 
@@ -5375,6 +5376,12 @@ def _cc_schema(conn):
         CREATE INDEX IF NOT EXISTS ix_wcs_ref ON world_correction_scope(scope_kind, scope_ref);
         CREATE TABLE IF NOT EXISTS world_correction_revision (
           id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS world_correction_fence (
+          evidence_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL, fenced_at TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS wcf_no_delete BEFORE DELETE ON world_correction_fence
+          BEGIN SELECT RAISE(ABORT, 'world_correction_fence is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS wcf_frozen BEFORE UPDATE ON world_correction_fence
+          BEGIN SELECT RAISE(ABORT, 'world_correction_fence rows are frozen'); END;
         CREATE TRIGGER IF NOT EXISTS wc_no_delete BEFORE DELETE ON world_correction
           BEGIN SELECT RAISE(ABORT, 'world_correction is append-only'); END;
         CREATE TRIGGER IF NOT EXISTS wcs_no_delete BEFORE DELETE ON world_correction_scope
@@ -5872,13 +5879,7 @@ def get_world_correction_proposal(proposal_id: str):
             row = None
         if row is None:
             raise HTTPException(status_code=404, detail="UNKNOWN_PROPOSAL")
-        out = _cc_proposal_wire(conn, row, _cc_index(conn))
-        if row["correction_id"]:            # what an interrupted host commit recovers from (opaque ids only)
-            done = conn.execute("SELECT correction_id, revision, evidence_id FROM world_correction"
-                                " WHERE proposal_id = ?", (proposal_id,)).fetchone()
-            if done is not None:
-                out["applied"] = {"correction_id": done[0], "revision": done[1], "evidence_id": done[2]}
-        return out
+        return _cc_proposal_wire(conn, row, _cc_index(conn))
     finally:
         conn.close()
 
@@ -6071,12 +6072,14 @@ def _cc_apply_locked(conn, proposal, document, verified, now):
             "applications": apps}
 
 
-# ---- the First Memory host's commit (owner proof checked here too) -------------------------------------------------
-# The First Memory host runs the approval on the existing K-ROOT chain: the owner's WebAuthn proof, the signer's
-# evidence, a signer RESERVE. It then commits here with the `owner-correction-commit` credential. That credential
-# authorizes nothing by itself: the Core API verifies the owner's own WebAuthn assertion over a challenge bound to
-# exactly this stored proposal, against the root-installed owner registration. A proposal applies once and an evidence
-# id once (UNIQUE). The signer-side RESERVE / CONFIRM / ABANDON stay with the host, which alone reaches the signer.
+# ---- the First Memory host's commit ---------------------------------------------------------------------------------
+# The approval authority is the K-ROOT signer, and only it (ADR-0017 D-12). The First Memory host, launched by the root
+# bridge, verifies the signer's evidence in full and RESERVEs it on the signer ledger before it commits here; it then
+# CONFIRMs, or ABANDONs. The `owner-correction-commit` credential reaches no one else: root holds it (api.env and the
+# root-only client file) and the bridge hands it only to the host it launches. This route cannot verify the signer
+# itself (Core API code never reaches the verifier), so it also checks the owner's own WebAuthn proof over exactly this
+# proposal: a second binding, never a substitute for the signer's evidence. A proposal applies once and an evidence id
+# once (UNIQUE), and never an evidence id the host has fenced (below).
 
 CC_COMMIT_SCOPE = "owner-correction-commit"
 CC_APPROVAL_FIELDS = frozenset({"evidence", "challenge", "challengeRecord", "assertion", "ownerCredential"})
@@ -6286,8 +6289,12 @@ def post_world_correction_apply(payload: dict = _Body(default=None), x_lilith_os
         authority.reserve(verified, pid)                       # signer-side single use, before any effect
         reserved = verified
         now = _cc_stamp()
+        _cc_fault_point("before_lock")
         conn.execute("BEGIN IMMEDIATE")
         try:
+            if conn.execute("SELECT 1 FROM world_correction_fence WHERE evidence_id = ?",
+                            (verified["evidenceId"],)).fetchone() is not None:
+                raise CorrectionRefused("EVIDENCE_FENCED")     # the host released this evidence: never commit it
             result = _cc_apply_locked(conn, proposal, document, verified, now)
             conn.execute("COMMIT")
         except BaseException:
@@ -6311,6 +6318,46 @@ def post_world_correction_apply(payload: dict = _Body(default=None), x_lilith_os
         raise
     finally:
         conn.close()
+
+
+@app.post("/os/world/corrections/fence")
+def post_world_correction_fence(payload: dict = _Body(default=None), x_lilith_os_write: str = _Header(default=None)):
+    """The First Memory host's recovery of an interrupted commit. Under the same write lock as apply: an evidence id
+    already committed answers APPLIED (the host CONFIRMs it); otherwise it is fenced, so no apply still in flight can
+    commit it later, and the answer is FENCED (the host ABANDONs it). Fencing only ever prevents a commit."""
+    _require_write_auth(x_lilith_os_write)
+    if _client_scope(_request_client.get()[0]) != CC_COMMIT_SCOPE:
+        raise HTTPException(status_code=403, detail="CORRECTION_FENCE_HOST_ONLY")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    pid, evidence_id = payload.get("proposal_id"), payload.get("evidence_id")
+    if not (isinstance(pid, str) and _CC_PROPOSAL_ID.fullmatch(pid)) \
+            or not (isinstance(evidence_id, str) and 0 < len(evidence_id) <= 128):
+        raise HTTPException(status_code=400, detail="proposal_id and evidence_id are required")
+    if not Path(DB).is_file():
+        raise HTTPException(status_code=503, detail="CORRECTION_STORE_UNAVAILABLE")
+    conn = _career_conn()
+    try:
+        _cc_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            done = conn.execute("SELECT correction_id, proposal_id, revision FROM world_correction"
+                                " WHERE evidence_id = ?", (evidence_id,)).fetchone()
+            if done is None:
+                conn.execute("INSERT OR IGNORE INTO world_correction_fence (evidence_id, proposal_id, fenced_at)"
+                             " VALUES (?, ?, ?)", (evidence_id, pid, _cc_stamp()))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="CORRECTION_STORE_UNAVAILABLE")
+    finally:
+        conn.close()
+    if done is None:
+        return {"state": "FENCED", "proposal_id": pid, "evidence_id": evidence_id}
+    return {"state": "APPLIED", "proposal_id": done[1], "evidence_id": evidence_id, "correction_id": done[0],
+            "revision": done[2]}
 
 
 # ---- live-ingestion holds (no revival, D-9) ---------------------------------------------------------------------

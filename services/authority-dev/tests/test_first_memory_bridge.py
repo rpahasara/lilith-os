@@ -4,7 +4,8 @@ signer socket (TEST_ONLY; POSIX; the identity tests need root and use the system
 1. a dropped host can never regain uid 0 (real, effective and saved ids; no supplementary groups);
 2. code a non-root principal can change is never run by the bridge, and the bridge never imports host code;
 3. malformed, unexpected or authority-bearing requests are refused before anything reaches the signer;
-4. the bridge supplies root's own genuine hold-store snapshot, never the caller's.
+4. the bridge supplies root's own genuine hold-store snapshot, never the caller's;
+5. the career-correction commit credential is root-only on disk and reaches only the launched host, on fd 4.
 """
 
 from __future__ import annotations
@@ -264,6 +265,61 @@ class TrustedTreeTests(unittest.TestCase):
         self.assertEqual((report["groups"], report["seteuid"]), ([], "REFUSED"))
         self.assertEqual(report["bridge"], {"status": "OK", "use": None})
         self.assertEqual([m.operation for m in sent], [W.LOOKUP_EVIDENCE_USE])
+
+    @unittest.skipUnless(CAN_EXECUTE, "needs root and a root-owned base")
+    def test_only_the_correction_form_receives_the_root_only_commit_credential(self):
+        import pwd
+        secret = json.dumps({"schemaVersion": 1, "coreApiUrl": "http://127.0.0.1:8000",
+                             "credential": "TEST_ONLY-" + "e" * 32}).encode()
+        with tempfile.TemporaryDirectory(dir=TRUSTED_BASE) as tmp, tempfile.TemporaryDirectory() as scratch:
+            os.chmod(tmp, 0o755)
+            tree = trusted_tree(Path(tmp))
+            out = Path(scratch)
+            os.chmod(out, 0o777)
+            client = out / "correction-client.json"
+            client.write_bytes(secret)
+            os.chmod(client, 0o600)                                         # root-only
+            entry = tree / "services/owner-memory-control/tools/first_memory_dev_host.py"
+            entry.write_text(
+                "import json, os, sys\n"
+                "report = {}\n"
+                "try:\n    report['fd4'] = os.read(4, 8192).decode()\n"
+                "except OSError:\n    report['fd4'] = None\n"
+                f"try:\n    open({str(client)!r}, 'rb'); report['file'] = 'READ'\n"
+                "except PermissionError:\n    report['file'] = 'DENIED'\n"
+                f"open({str(out)!r} + '/' + sys.argv[1] + '.json', 'w').write(json.dumps(report))\n")
+            os.chmod(entry, 0o644)
+
+            def run(form, path=client):
+                return ROOT_CLI.run_first_memory(
+                    form, "wcp.0123456789abcdef01234567", tree=str(tree), entry=str(entry), python=sys.executable,
+                    user=UNPRIVILEGED, hold_snapshot=dict, exchange=lambda f: {}, correction_client=str(path))
+
+            self.assertEqual(run("career-correction")["hostExit"], 0)
+            self.assertEqual(run("recall")["hostExit"], 0)
+            corrected = json.loads((out / "career-correction.json").read_text())
+            recalled = json.loads((out / "recall.json").read_text())
+            self.assertEqual((corrected["fd4"], corrected["file"]), (secret.decode(), "DENIED"))
+            self.assertEqual((recalled["fd4"], recalled["file"]), (None, "DENIED"))
+            refused = []
+            for mode in (0o640, 0o604, 0o620):                              # any group or other access
+                os.chmod(client, mode)
+                with self.assertRaises(ROOT_CLI.Refused) as caught:
+                    run("career-correction")
+                refused.append(caught.exception.reason)
+            os.chmod(client, 0o600)
+            os.chown(client, pwd.getpwnam(UNPRIVILEGED).pw_uid, -1)          # not root's
+            with self.assertRaises(ROOT_CLI.Refused) as caught:
+                run("career-correction")
+            refused.append(caught.exception.reason)
+            os.chown(client, 0, -1)
+            link = out / "link.json"
+            link.symlink_to(client)
+            for path in (link, out / "absent.json"):
+                with self.assertRaises(ROOT_CLI.Refused) as caught:
+                    run("career-correction", path)
+                refused.append(caught.exception.reason)
+        self.assertEqual(refused, ["CORRECTION_CLIENT_UNTRUSTED"] * 4 + ["CORRECTION_CLIENT_UNAVAILABLE"] * 2)
 
     def test_cli_forms_are_closed(self):
         for argv, euid, reason in ((["first-memory", "recall", "sess.a"], 1000, "NOT_ROOT"),
