@@ -7,7 +7,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 API = REPO / "src" / "app" / "api" / "lilith"
 HELPER = REPO / "src" / "lib" / "core-api-credentials.ts"
-WRITES = {"drafts/route.ts", "drafts/[draftId]/route.ts", "tasks/route.ts", "tasks/[taskId]/route.ts"}
+WRITES = {"drafts/route.ts", "drafts/[draftId]/route.ts", "tasks/route.ts", "tasks/[taskId]/route.ts",
+          "corrections/route.ts"}
 READS = {"conversation/route.ts", "conversation/evidence/route.ts", "[...path]/route.ts"}
 
 

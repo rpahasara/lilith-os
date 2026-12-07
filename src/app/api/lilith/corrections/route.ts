@@ -27,12 +27,14 @@ function noBackend() {
   return NextResponse.json({ error: "LILITH_API_URL is not configured" }, { status: 503 });
 }
 
+// The write credential is sent only with the proposal POST; the review GET sends the read credential.
 async function forward(method: "GET" | "POST", url: string, body: string | undefined,
+                       credentials: Record<string, string>,
                        sanitize: (status: number, text: string) => { status: number; body: string }) {
   try {
     const upstream = await fetch(url, {
       method,
-      headers: { "content-type": "application/json", accept: "application/json", ...coreApiHeaders(method === "POST") },
+      headers: { "content-type": "application/json", accept: "application/json", ...credentials },
       body,
       cache: "no-store",
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
@@ -52,7 +54,7 @@ export async function GET(req: NextRequest) {
   if (denied) return denied;
   const base = baseUrl();
   if (!base) return noBackend();
-  return forward("GET", `${base}/os/world/corrections/review`, undefined, sanitizeReview);
+  return forward("GET", `${base}/os/world/corrections/review`, undefined, { ...coreApiHeaders() }, sanitizeReview);
 }
 
 export async function POST(req: NextRequest) {
@@ -68,5 +70,6 @@ export async function POST(req: NextRequest) {
   }
   const body = proposalBody(raw);
   if (!body) return NextResponse.json({ error: "INVALID_PROPOSAL" }, { status: 400 });
-  return forward("POST", `${base}/os/world/corrections/proposals`, JSON.stringify(body), sanitizeProposeResponse);
+  return forward("POST", `${base}/os/world/corrections/proposals`, JSON.stringify(body), { ...coreApiHeaders(true) },
+                 sanitizeProposeResponse);
 }
