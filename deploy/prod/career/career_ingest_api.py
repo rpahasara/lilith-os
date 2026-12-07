@@ -50,9 +50,14 @@ def run(ext, client, now=None, out=print) -> dict:
     messages = list({(m["account"], m["message_id"]): m for m in messages}.values())
 
     seen = client.seen([m["message_id"] for m in messages])
-    counts = {"career": 0, "ignored": 0, "duplicates": 0, "python": 0, "lilith": 0, "model_calls": 0}
+    counts = {"career": 0, "ignored": 0, "duplicates": 0, "python": 0, "lilith": 0, "model_calls": 0,
+              "intake_quarantine": 0}
+    quarantined = getattr(client, "quarantined", set())
     items = []
     for message in messages:
+        if message["message_id"] in quarantined:   # the owner marked it a test email: never classified
+            counts["intake_quarantine"] += 1
+            continue
         if message["message_id"] in seen:
             counts["duplicates"] += 1
             continue
@@ -67,8 +72,9 @@ def run(ext, client, now=None, out=print) -> dict:
 
     response = client.submit(items) if items else {"stage_changes": [], "recorded": 0, "duplicates": 0}
     # Recorded concurrently by another run between the seen check and the submit: not new career mail.
-    counts["career"] -= response["duplicates"]
+    counts["career"] -= response["duplicates"] + response.get("quarantined", 0)
     counts["duplicates"] += response["duplicates"]
+    counts["intake_quarantine"] += response.get("quarantined", 0)
 
     for account, _ in accounts:  # only now: every batch has been accepted
         state.setdefault("accounts", {}).setdefault(account, {})["last_scan_epoch"] = now_epoch
@@ -85,7 +91,7 @@ def run(ext, client, now=None, out=print) -> dict:
     out("CAREER INTELLIGENCE V2 OK "
         f"scanned={len(messages)} career={counts['career']} ignored={counts['ignored']} "
         f"duplicates={counts['duplicates']} python={counts['python']} lilith={counts['lilith']} "
-        f"model_calls={counts['model_calls']}")
+        f"model_calls={counts['model_calls']} intake_quarantine={counts['intake_quarantine']}")
     return {"counts": counts, "stage_changes": response["stage_changes"]}
 
 

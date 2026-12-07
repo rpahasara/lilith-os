@@ -27,6 +27,8 @@ WRITES = {
     "/os/drafts/{draft_id}": lambda c: app.discard_draft("d.x", x_lilith_os_write=c),
     "/os/owner-memory": lambda c: app.post_owner_memory({}, x_lilith_os_write=c),
     "/os/learning-events": lambda c: app.post_learning_events({}, x_lilith_os_write=c),
+    "/os/world/corrections/proposals": lambda c: app.post_world_correction_proposal({}, x_lilith_os_write=c),
+    "/os/world/corrections/apply": lambda c: app.post_world_correction_apply({}, x_lilith_os_write=c),
 }
 OTHER_AUTH = {"/os/conversation", "/os/conversation/evidence"}          # fail-closed through _require_capture_auth
 

@@ -233,7 +233,7 @@ class Idempotency(Base):
     def test_seen_reports_only_recorded_ids(self):
         self.intake([item("m1")])
         out = app.career_intake_seen({"message_ids": ["m1", "m2", "m1"]}, x_lilith_os_career_intake=TOKEN)
-        self.assertEqual(out, {"seen": ["m1"]})
+        self.assertEqual(out, {"seen": ["m1"], "quarantined": []})       # quarantined ids are also "seen"
 
     def test_concurrent_identical_batches_record_each_message_once(self):
         batch = [item(f"m{i}", stage="interview", role=f"TEST_ONLY Role {i}") for i in range(5)]

@@ -85,6 +85,7 @@ def career_applications():
             ORDER BY ja.last_activity DESC
         """).fetchall()
 
+        idx = _cc_index(conn)
         result = []
         for row in rows:
             d = dict(row)
@@ -98,6 +99,21 @@ def career_applications():
                 if (name or contact)
                 else None
             )
+            # Owner corrections (ADR-0017): a hidden application is left out; values and labels are the corrected
+            # ones. stage/role/company are the classifier's interpretation unless the owner confirmed them.
+            view = _cc_app_view(conn, idx, d["id"], d["stage"], d["role"], d["company"])
+            if view is None:
+                continue
+            values = view["values"]
+            d["stage"] = values["stage"]
+            d["role"] = values["role"] if values["role"] is not None else "Unknown"
+            d["company"] = values["company"] if values["company"] is not None else "Unknown"
+            if view["hidden_messages"]:
+                visible = sorted(view["visible"], key=lambda a: (a[4] or "", a[0]))
+                d["activities"] = len(visible)
+                d["last_activity_summary"] = visible[-1][3] if visible else None
+            d["correction"] = {"state": view["state"], "labels": view["labels"],
+                               "hidden_messages": view["hidden_messages"], "revision": idx.revision}
             result.append(d)
 
         return result
@@ -111,6 +127,9 @@ def career_pipeline():
     conn = db()
 
     try:
+        idx = _cc_index(conn)
+        if not idx.empty:                  # owner corrections: count the corrected applications
+            return _cc_corrected_pipeline(conn, idx)[1]
         rows = conn.execute("""
             SELECT
                 stage,
@@ -136,6 +155,7 @@ def career_activity(limit: int = 50):
     conn = db()
 
     try:
+        idx = _cc_index(conn)
         rows = conn.execute("""
             SELECT
                 ca.id,
@@ -145,7 +165,8 @@ def career_activity(limit: int = 50):
                 ca.occurred_at,
                 ca.confidence,
                 COALESCE(c.name, 'Unknown') AS company,
-                ja.role_title AS role
+                ja.role_title AS role,
+                %s AS source_message_id
             FROM career_activities ca
             JOIN job_applications ja
               ON ja.id = ca.application_id
@@ -153,9 +174,20 @@ def career_activity(limit: int = 50):
               ON c.id = ja.company_id
             ORDER BY ca.occurred_at DESC, ca.id DESC
             LIMIT ?
-        """, (limit,)).fetchall()
+        """ % _cc_col(conn, "career_activities", "source_message_id", "ca."),
+            (limit if idx.empty else min(2000, limit * 10),)).fetchall()
 
-        return [dict(row) for row in rows]
+        hidden = _cc_hidden_app_ids(conn, idx) if not idx.empty else set()
+        out = []
+        for row in rows:
+            d = dict(row)
+            mid = d.pop("source_message_id", None)
+            if d["application_id"] in hidden or idx.message_hidden(mid):
+                continue                   # owner-retracted or quarantined (ADR-0017)
+            # the message was received (observed); its activity type is the classifier's interpretation
+            d["knowledge"] = {"message": "received", "activity_type": "interpreted"}
+            out.append(d)
+        return out[:limit]
 
     finally:
         conn.close()
@@ -365,6 +397,9 @@ def os_overview():
             row["stage"]: row["count"]
             for row in pipeline_rows
         }
+        idx = _cc_index(conn)
+        if not idx.empty:                  # owner corrections: the corrected applications
+            total_apps, pipeline = _cc_corrected_pipeline(conn, idx)
 
         recent_audit = conn.execute("""
             SELECT
@@ -399,6 +434,12 @@ def os_overview():
                 ORDER BY id DESC
                 LIMIT 10
             """).fetchall()
+
+        if not idx.empty:                  # no recent-activity row of an owner-hidden application
+            hidden = {str(a) for a in _cc_hidden_app_ids(conn, idx)}
+            recent_audit = [r for r in recent_audit
+                            if not (r["entity_type"] in ("job_application", "application")
+                                    and str(r["entity_id"]) in hidden)]
 
     finally:
         conn.close()
@@ -536,15 +577,19 @@ def _career_memory_records(conn):
             ca.id, ca.application_id, ca.activity_type, ca.title, ca.details,
             ca.source, ca.occurred_at, ca.confidence,
             ja.role_title, ja.company_id, ja.stage,
-            c.name AS company_name
+            c.name AS company_name, %s AS source_message_id
         FROM career_activities ca
         JOIN job_applications ja ON ja.id = ca.application_id
         LEFT JOIN companies c ON c.id = ja.company_id
         ORDER BY ca.occurred_at DESC, ca.id DESC
-    """).fetchall()
+    """ % _cc_col(conn, "career_activities", "source_message_id", "ca.")).fetchall()
 
+    idx = _cc_index(conn)
+    hidden = _cc_hidden_app_ids(conn, idx) if not idx.empty else set()
     records = []
     for r in rows:
+        if r["application_id"] in hidden or idx.message_hidden(r["source_message_id"]):
+            continue                       # owner-retracted or quarantined (ADR-0017)
         entities = [{
             "id": "application_%s" % r["application_id"],
             "type": "application",
@@ -578,6 +623,8 @@ def _career_memory_records(conn):
                 "label": "Career activity: %s" % (r["activity_type"] or "event"),
                 "at": at,
             },
+            # the message was received; the activity type is the classifier's interpretation (ADR-0017 D-4..D-7)
+            "knowledge": {"message": "received", "activity_type": "interpreted"},
             "created_at": at,
             "updated_at": at,
             "last_accessed": None,
@@ -649,7 +696,30 @@ def _all_memory_records(conn):
     return records
 
 
+def _cc_memory_hidden(conn):
+    """(hidden application ids, hidden company ids, hidden person ids): a company or contact known only through
+    owner-hidden applications is hidden with them; one with any other link stays (D-10)."""
+    idx = _cc_index(conn)
+    if idx.empty:
+        return set(), set(), set()
+    apps = _cc_hidden_app_ids(conn, idx)
+    if not apps:
+        return apps, set(), set()
+    rows = conn.execute("SELECT id, company_id, recruiter_id FROM job_applications").fetchall()
+    shown_companies = {r[1] for r in rows if r[0] not in apps and r[1] is not None}
+    shown_people = {r[2] for r in rows if r[0] not in apps and r[2] is not None}
+    companies = {r[1] for r in rows if r[0] in apps and r[1] is not None} - shown_companies
+    people = set()
+    for pid, cid in conn.execute("SELECT id, company_id FROM people").fetchall():
+        linked_hidden = any(r[2] == pid for r in rows if r[0] in apps)
+        if linked_hidden and pid not in shown_people and (cid is None or cid in companies):
+            people.add(pid)
+    return apps, companies, people
+
+
 def _memory_entities(conn, records):
+    hidden_apps, hidden_companies, hidden_people = _cc_memory_hidden(conn)
+    idx = _cc_index(conn)
     counts = {}
     for r in records:
         for e in r["entities"]:
@@ -660,6 +730,8 @@ def _memory_entities(conn, records):
     for p in conn.execute(
         "SELECT id, name, email, company_id, role FROM people"
     ).fetchall():
+        if p["id"] in hidden_people:
+            continue
         eid = "person_%s" % p["id"]
         label = p["name"] or p["email"] or "Person %s" % p["id"]
         entities.append({
@@ -669,6 +741,8 @@ def _memory_entities(conn, records):
         })
 
     for c in conn.execute("SELECT id, name, domain FROM companies").fetchall():
+        if c["id"] in hidden_companies:
+            continue
         eid = "company_%s" % c["id"]
         entities.append({
             "id": eid, "type": "company",
@@ -679,11 +753,18 @@ def _memory_entities(conn, records):
     for a in conn.execute(
         "SELECT id, role_title, stage FROM job_applications"
     ).fetchall():
+        if a["id"] in hidden_apps:
+            continue
         eid = "application_%s" % a["id"]
+        stage, role = a["stage"], a["role_title"]
+        if not idx.empty:                  # the corrected stage and role
+            view = _cc_app_view(conn, idx, a["id"], stage, role, None)
+            if view is not None:
+                stage, role = view["values"]["stage"], view["values"]["role"]
         entities.append({
             "id": eid, "type": "application",
-            "label": a["role_title"] or "Application %s" % a["id"],
-            "subtitle": a["stage"], "memory_count": counts.get(eid, 0),
+            "label": role or "Application %s" % a["id"],
+            "subtitle": stage, "memory_count": counts.get(eid, 0),
         })
 
     proj_dir = MEM / "projects"
@@ -706,10 +787,13 @@ def _memory_entities(conn, records):
 
 
 def _memory_relationships(conn):
+    hidden_apps, hidden_companies, hidden_people = _cc_memory_hidden(conn)
     rels = []
     for p in conn.execute(
         "SELECT id, company_id FROM people WHERE company_id IS NOT NULL"
     ).fetchall():
+        if p["id"] in hidden_people or p["company_id"] in hidden_companies:
+            continue
         rels.append({
             "id": "rel_pc_%s" % p["id"],
             "from": "person_%s" % p["id"],
@@ -719,6 +803,8 @@ def _memory_relationships(conn):
     for a in conn.execute(
         "SELECT id, company_id, recruiter_id FROM job_applications"
     ).fetchall():
+        if a["id"] in hidden_apps:
+            continue
         if a["company_id"] is not None:
             rels.append({
                 "id": "rel_ac_%s" % a["id"],
@@ -1565,6 +1651,8 @@ CLIENT_SCOPES = {
     "owner-memory-propose": ("LILITH_OS_OWNER_MEMORY_TOKEN", frozenset({
         ("GET", "/os/owner-memory"), ("POST", "/os/owner-memory"), ("GET", "/os/learning-events"),
         ("POST", "/os/learning-events"), ("GET", "/os/goals"),
+        # Cognitive Integrity: Hermes may PROPOSE a career correction (a pending row); it can never apply one
+        ("POST", "/os/world/corrections/proposals"), ("GET", "/os/world/corrections/review"),
     })),
 }
 
@@ -1782,8 +1870,32 @@ def learning_career_events(after: int = 0, limit: int = 10, x_lilith_os_learning
                        for r in conn.execute("PRAGMA table_info(career_events)").fetchall())
         if schema != LEARNING_CAREER_EVENTS_COLUMNS:
             raise HTTPException(status_code=409, detail="SOURCE_SCHEMA_MISMATCH")
-        rows = conn.execute("SELECT id, event_type, entity_type, entity_id, source, created_at FROM career_events"
-                            " WHERE id > ? ORDER BY id ASC LIMIT ?", (after, limit)).fetchall()
+        idx = _cc_index(conn)
+        if idx.empty:
+            rows = conn.execute("SELECT id, event_type, entity_type, entity_id, source, created_at FROM career_events"
+                                " WHERE id > ? ORDER BY id ASC LIMIT ?", (after, limit)).fetchall()
+        else:
+            # Owner-hidden applications and messages are not learned from (ADR-0017). Skipped rows are passed over
+            # on the server, so a cursor never stalls on them.
+            hidden = _cc_hidden_app_ids(conn, idx)
+            rows, cursor = [], after
+            while len(rows) < limit:
+                batch = conn.execute("SELECT id, event_type, entity_type, entity_id, source, created_at, payload_json"
+                                     " FROM career_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+                                     (cursor, 200)).fetchall()
+                if not batch:
+                    break
+                for r in batch:
+                    cursor = r[0]
+                    try:
+                        mid = (json.loads(r[6] or "{}") or {}).get("message_id")
+                    except (ValueError, AttributeError):
+                        mid = None
+                    if r[3] in hidden or idx.message_hidden(mid):
+                        continue
+                    rows.append(r[:6])
+                    if len(rows) == limit:
+                        break
     except sqlite3.Error:
         raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
     finally:
@@ -2601,6 +2713,15 @@ def _world_reconcile(conn, entity_type, entity_id, predicate, value, epistemic,
     )
     row = conn.execute("SELECT * FROM world_belief WHERE key=?", (key,)).fetchone()
 
+    # Owner corrections govern new career evidence before any rule (ADR-0017 D-9): a retracted or hidden belief is not
+    # revived, a disputed one stays disputed, and evidence contradicting an owner confirmation becomes a conflict.
+    if entity_type == "career.application" and source_class not in ("OWNER_CONFIRMATION", "CORRECTED_PROJECTION"):
+        hold = _cc_hold(conn, str(entity_id), predicate, vjson)
+        if hold is not None:
+            result = _cc_held(conn, hold, key, corr, now, source_class, epistemic, row)
+            conn.commit()
+            return result
+
     # R0 — no current belief
     if row is None:
         conf, tier, basis = _world_confidence(epistemic, 0, "ACTIVE")
@@ -2626,7 +2747,10 @@ def _world_reconcile(conn, entity_type, entity_id, predicate, value, epistemic,
         corrob = conn.execute(
             "SELECT COUNT(*) c FROM world_belief_evidence WHERE belief_key=? AND value_json=?",
             (key, vjson)).fetchone()["c"] - 1
-        life = "ACTIVE" if cur_life in ("STALE", "CONFLICTED") else cur_life
+        # Repetition never clears an owner conflict (EP-8, ADR-0017 D-9): only the owner resolves those.
+        owner_open = conn.execute("SELECT 1 FROM world_belief_conflict WHERE belief_key=? AND resolved_at IS NULL"
+                                  " AND reason LIKE 'owner_%' LIMIT 1", (key,)).fetchone() is not None
+        life = ("ACTIVE" if cur_life in ("STALE", "CONFLICTED") and not owner_open else cur_life)
         eff_epi = epistemic if new_rank >= cur_rank else cur_epi
         conf, tier, basis = _world_confidence(eff_epi, corrob, life)
         conn.execute("UPDATE world_belief SET lifecycle_state=?, epistemic_state=?, confidence=?,"
@@ -2634,7 +2758,7 @@ def _world_reconcile(conn, entity_type, entity_id, predicate, value, epistemic,
                      (life, eff_epi, conf, tier, basis, now, key))
         if life != cur_life:
             conn.execute("UPDATE world_belief_conflict SET resolved_at=? WHERE belief_key=?"
-                         " AND resolved_at IS NULL", (now, key))
+                         " AND resolved_at IS NULL AND reason NOT LIKE 'owner_%'", (now, key))
         _world_trace(conn, corr, key, now, cur_life, life, cur_epi, eff_epi, conf, basis,
                      source_class, "idempotent_corroboration")
         conn.commit()
@@ -2654,7 +2778,7 @@ def _world_reconcile(conn, entity_type, entity_id, predicate, value, epistemic,
                      " observed_at=?, updated_at=?, expires_at=?, revision=? WHERE key=?",
                      (vjson, epistemic, conf, tier, basis, observed_at, now, expires_at, rev, key))
         conn.execute("UPDATE world_belief_conflict SET resolved_at=? WHERE belief_key=?"
-                     " AND resolved_at IS NULL", (now, key))
+                     " AND resolved_at IS NULL AND reason NOT LIKE 'owner_%'", (now, key))
         _world_trace(conn, corr, key, now, cur_life, "ACTIVE", cur_epi, epistemic, conf, basis,
                      source_class, reason, superseded=[key])
         conn.commit()
@@ -2744,6 +2868,12 @@ def submit_inference_candidate(entity_type, entity_id, predicate, value, basis=N
 
 def apply_verified_delta(entity_type, entity_id, predicate, value, verification_ref=None,
                          mirror_audit=False, conn=None, **kw):
+    # VERIFIED is independent external verification only (ADR-0017 D-5/D-6): an owner approval, a correction or a
+    # missing reference never makes a fact VERIFIED.
+    if not (isinstance(verification_ref, str) and verification_ref.startswith("EXTERNAL:")
+            and len(verification_ref) > len("EXTERNAL:")
+            and not any(m in verification_ref for m in ("wco.", "wcp.", "OWNER", "owner"))):
+        raise ValueError("VERIFIED_NEEDS_EXTERNAL_REFERENCE")
     own = conn is None
     conn = conn or db()
     kw.setdefault("origin_ref", verification_ref)
@@ -2819,6 +2949,8 @@ def world_ingest_career(limit=200):
     conn = db()
     try:
         _ensure_world_schema(conn)
+        _cc_relabel_career_inferences(conn)
+        idx = _cc_index(conn)
         apps = conn.execute(
             "SELECT ja.id, ja.role_title, ja.stage, ja.status, ja.last_activity,"
             " ja.source_account, c.name AS company FROM job_applications ja"
@@ -2828,13 +2960,19 @@ def world_ingest_career(limit=200):
             eid = a["id"]
             if _world_tombstoned(guard, "career.application", eid):
                 continue
+            proj = _cc_projection(conn, idx, eid, a["stage"])
+            if proj is None and idx.app(eid)[0] is None:
+                continue                  # every message of it was retracted: nothing of it is current evidence
             prov = dict(source_type="career.application", source_id="career-store",
                         origin_ref="job_applications/%s" % eid, observed_at=a["last_activity"],
                         note=("acct:%s" % a["source_account"]) if a["source_account"] else None)
-            for pred, val in (("status", a["stage"]), ("role", a["role_title"]),
-                              ("company", a["company"]), ("last_activity", a["last_activity"])):
+            # stage, role and company are the classifier's interpretation (INFERRED); the activity time is observed
+            for pred, val, epi in (("status", proj[0] if proj else a["stage"], "INFERRED"),
+                                   ("role", a["role_title"], "INFERRED"), ("company", a["company"], "INFERRED"),
+                                   ("last_activity", a["last_activity"], "OBSERVED")):
                 if val is not None:
-                    submit_observation("career.application", eid, pred, val, conn=conn, **prov)
+                    _world_reconcile(conn, "career.application", eid, pred, val, epi,
+                                     CC_CLASSIFIER_SOURCE if epi == "INFERRED" else "LIVE_CONNECTOR", **prov)
                     n += 1
         return {"applications": len(apps), "observations": n}
     finally:
@@ -2902,7 +3040,22 @@ def _world_ensure_once():
             c.close()
 
 
-def _belief_to_wire(r, conn):
+def _cc_belief_correction(idx, r):
+    """The owner's correction governing a career belief, or None (ADR-0017): CONFIRMED / DISPUTED / RETRACTED /
+    QUARANTINED, at application or field level."""
+    if idx is None or idx.empty or r["entity_type"] != "career.application":
+        return None
+    app_state, app_cid = idx.app(r["entity_id"])
+    field = {v: k for k, v in CC_FIELDS.items()}.get(r["predicate"])
+    fstate, _v, fcid = idx.field(r["entity_id"], field) if field else (None, None, None)
+    if fstate:
+        return {"state": fstate, "scope": "field", "correction_id": fcid}
+    if app_state:
+        return {"state": app_state, "scope": "application", "correction_id": app_cid}
+    return None
+
+
+def _belief_to_wire(r, conn, idx=None):
     ev = conn.execute("SELECT source_class, source_id, source_type, correlation_id, observed_at,"
                       " confidence, origin_ref, note FROM world_belief_evidence WHERE belief_key=?"
                       " AND superseded=0 ORDER BY id DESC", (r["key"],)).fetchall()
@@ -2921,6 +3074,7 @@ def _belief_to_wire(r, conn):
         "observed_at": r["observed_at"], "created_at": r["created_at"], "updated_at": r["updated_at"],
         "expires_at": r["expires_at"], "revision": r["revision"],
         "supersedes": [], "contradicted_by": contradicted,
+        "owner_correction": _cc_belief_correction(idx, r),
     }
 
 
@@ -2941,7 +3095,8 @@ def os_world(entity_type: str = None, entity_id: str = None,
             q += " AND entity_id=?"; args.append(str(entity_id))
         q += " ORDER BY entity_type, entity_id, predicate LIMIT ?"; args.append(int(limit))
         rows = conn.execute(q, args).fetchall()
-        beliefs = [_belief_to_wire(r, conn) for r in rows]
+        idx = _cc_index(conn)
+        beliefs = [_belief_to_wire(r, conn, idx) for r in rows]
         by_life, by_epi = {}, {}
         for r in conn.execute("SELECT lifecycle_state, epistemic_state, COUNT(*) c FROM world_belief"
                               " GROUP BY lifecycle_state, epistemic_state").fetchall():
@@ -2950,7 +3105,7 @@ def os_world(entity_type: str = None, entity_id: str = None,
         last = conn.execute("SELECT MAX(updated_at) m FROM world_belief").fetchone()["m"]
         meta = {"total": sum(by_life.values()), "by_lifecycle": by_life, "by_epistemic": by_epi,
                 "conflicted": by_life.get("CONFLICTED", 0), "stale": by_life.get("STALE", 0),
-                "last_reconciled_at": last}
+                "last_reconciled_at": last, "correction_revision": idx.revision}
         return {"beliefs": beliefs, "meta": meta}
     finally:
         conn.close()
@@ -2964,7 +3119,7 @@ def os_world_key(key: str):
         r = conn.execute("SELECT * FROM world_belief WHERE key=?", (key,)).fetchone()
         if r is None:
             raise HTTPException(status_code=404, detail="no belief for key")  # honest UNKNOWN
-        return _belief_to_wire(r, conn)
+        return _belief_to_wire(r, conn, _cc_index(conn))
     finally:
         conn.close()
 
@@ -3003,7 +3158,7 @@ def _world_cursor_set(conn, name, last_id):
         (name, int(last_id), _wm_now()))
 
 
-def _world_ingest_one(conn, entity_type, entity_id, predicate, value, prov):
+def _world_ingest_one(conn, entity_type, entity_id, predicate, value, prov, epistemic="OBSERVED"):
     """Idempotent single-observation ingest. Skips when identical evidence for the
     same (belief_key, origin_ref, value) already exists (defence-in-depth beyond
     the cursor), and skips None values (unavailable field never overwrites).
@@ -3019,7 +3174,10 @@ def _world_ingest_one(conn, entity_type, entity_id, predicate, value, prov):
             (key, origin, vj)).fetchone()
         if dup:
             return False
-    submit_observation(entity_type, entity_id, predicate, value, conn=conn, **prov)
+    if epistemic == "INFERRED":     # a model's classification is an interpretation (ADR-0017 D-7)
+        _world_reconcile(conn, entity_type, entity_id, predicate, value, "INFERRED", CC_CLASSIFIER_SOURCE, **prov)
+    else:
+        submit_observation(entity_type, entity_id, predicate, value, conn=conn, **prov)
     return True
 
 
@@ -3039,12 +3197,15 @@ def world_ingest_from_events(limit=1000):
     try:
         _ensure_world_schema(conn)
         _ensure_world_ingest_schema(conn)
+        _cc_relabel_career_inferences(conn)
+        idx = _cc_index(conn)
         last = _world_cursor_get(conn, "career_events")
         if guard is not None:
             last = max(last, guard["through"])      # a restored cursor must not replay events FORGET already covered
         events = conn.execute(
-            "SELECT id, entity_type, entity_id, source, confidence, created_at "
-            "FROM career_events WHERE id > ? ORDER BY id LIMIT ?", (last, limit)).fetchall()
+            "SELECT id, entity_type, entity_id, source, confidence, created_at, %s AS payload_json "
+            "FROM career_events WHERE id > ? ORDER BY id LIMIT ?" % _cc_col(conn, "career_events", "payload_json"),
+            (last, limit)).fetchall()
         if not events:
             return {"new_events": 0, "beliefs_touched": 0, "cursor": last}
         max_id = last
@@ -3054,9 +3215,17 @@ def world_ingest_from_events(limit=1000):
                 max_id = e["id"]
             et = (e["entity_type"] or "").lower()
             if et in ("job_application", "application", "job_applications") and e["entity_id"] is not None:
-                latest_evt[e["entity_id"]] = (e["id"], e["source"], e["confidence"], e["created_at"])
+                try:
+                    payload = json.loads(e["payload_json"] or "{}")
+                except ValueError:
+                    payload = {}
+                payload = payload if isinstance(payload, dict) else {}
+                if idx.message_hidden(payload.get("message_id")):
+                    continue          # a retracted or quarantined message is not evidence (ADR-0017 D-10)
+                latest_evt[e["entity_id"]] = (e["id"], e["source"], e["confidence"], e["created_at"],
+                                              payload.get("classification_source"))
         touched = 0
-        for aid, (evid, src, conf, cat) in latest_evt.items():
+        for aid, (evid, src, conf, cat, classified_by) in latest_evt.items():
             if _world_tombstoned(guard, "career.application", aid):
                 continue
             row = conn.execute(
@@ -3065,14 +3234,20 @@ def world_ingest_from_events(limit=1000):
                 "WHERE ja.id=?", (aid,)).fetchone()
             if row is None:
                 continue  # event referenced an application not present -> skip (no fabrication)
+            proj = _cc_projection(conn, idx, aid, row["stage"])
+            if proj is None and idx.app(aid)[0] is None:
+                continue          # every message of it was retracted: nothing of it is current evidence
             prov = dict(source_type="career.application", source_id="career-events",
                         origin_ref="career_events/%s" % evid,
                         observed_at=cat or row["last_activity"],
                         correlation_id="evt_%s" % evid,
-                        note=("acct" if row["source_account"] else None))
-            for pred, val in (("status", row["stage"]), ("role", row["role_title"]),
-                              ("company", row["company"]), ("last_activity", row["last_activity"])):
-                if _world_ingest_one(conn, "career.application", aid, pred, val, prov):
+                        note=" ".join(x for x in ("acct" if row["source_account"] else None,
+                                                  "classified_by:%s" % classified_by if classified_by else None)
+                                      if x) or None)
+            for pred, val, epi in (("status", proj[0] if proj else row["stage"], "INFERRED"),
+                                   ("role", row["role_title"], "INFERRED"), ("company", row["company"], "INFERRED"),
+                                   ("last_activity", row["last_activity"], "OBSERVED")):
+                if _world_ingest_one(conn, "career.application", aid, pred, val, prov, epi):
                     touched += 1
         _world_cursor_set(conn, "career_events", max_id)
         conn.commit()
@@ -4204,6 +4379,15 @@ def career_notifications_pending(x_lilith_os_career_notify: str = _Header(defaul
     finally:
         conn.close()
     out = [n for n in (_career_notify_row(r, guard) for r in rows) if n is not None]
+    conn = _learning_ro_conn()
+    try:                                   # never announce an owner-hidden application (ADR-0017)
+        idx = _cc_index(conn)
+        hidden = _cc_hidden_app_ids(conn, idx) if not idx.empty else set()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="SOURCE_UNAVAILABLE")
+    finally:
+        conn.close()
+    out = [n for n in out if n["application_id"] not in hidden]
     return {"notifications": out, "window_hours": CAREER_NOTIFY_WINDOW_HOURS}
 
 
@@ -4435,7 +4619,10 @@ def career_intake_seen(payload: dict = _Body(default=None), x_lilith_os_career_i
         raise HTTPException(status_code=400, detail=f"message_ids must list at most {_CAREER_MAX_IDS} ids")
     conn = _career_conn()
     try:
-        return {"seen": sorted({i for i in ids if _career_already_processed(conn, i)})}
+        idx = _cc_index(conn)
+        quarantined = sorted({i for i in ids if idx.message_hidden(i)})   # CI-3: never classified, never recorded
+        return {"seen": sorted({i for i in ids if _career_already_processed(conn, i)} | set(quarantined)),
+                "quarantined": quarantined}
     finally:
         conn.close()
 
@@ -4453,8 +4640,12 @@ def career_intake(payload: dict = _Body(default=None), x_lilith_os_career_intake
         conn.execute("BEGIN IMMEDIATE")
         try:
             results, seen_now = [], set()
+            idx = _cc_index(conn)
             for item in items:
                 mid = item["message"]["message_id"]
+                if idx.message_hidden(mid):          # CI-3: an owner-quarantined (or retracted) message is refused
+                    results.append({"message_id": mid, "status": "quarantined"})
+                    continue
                 if mid in seen_now or _career_already_processed(conn, mid):
                     results.append({"message_id": mid, "status": "duplicate"})
                     continue
@@ -4470,8 +4661,9 @@ def career_intake(payload: dict = _Body(default=None), x_lilith_os_career_intake
         conn.close()
     changes = [r.pop("change") for r in results if "change" in r]
     return {"results": results, "stage_changes": changes,
-            "recorded": sum(r["status"] != "duplicate" for r in results),
-            "duplicates": sum(r["status"] == "duplicate" for r in results)}
+            "recorded": sum(r["status"] not in ("duplicate", "quarantined") for r in results),
+            "duplicates": sum(r["status"] == "duplicate" for r in results),
+            "quarantined": sum(r["status"] == "quarantined" for r in results)}
 
 
 @app.post("/career/intake/notified")
@@ -5072,4 +5264,960 @@ def career_resolver_merge(payload: dict = _Body(default=None),
 
 # ============================================================================
 # END CAREER RESOLVER
+# ============================================================================
+
+
+# ============================================================================
+# BEGIN CAREER CORRECTIONS — owner corrections to owner-personal career information  [additive]
+# Cognitive Integrity CI-1 (correction core, epistemic separation), CI-3 (message quarantine), CI-4 (read views).
+# ADR-0017: the owner is the sole acceptor; owner evidence comes only from the existing K-ROOT signer (D-12). Agents may
+# PROPOSE (pending rows only, D-13). Apply is refused until an owner-evidence verifier is installed (`_cc_authority`,
+# CI-2). A correction never deletes or tombstones (D-11): CRM rows are never modified (ADR-0007); every view reads a
+# corrected projection; beliefs keep their evidence and history, and a correction is undone only by an owner revoke.
+#
+#   confirm     an application is genuine, or one field value (stage, role, company) -> USER_ASSERTED / OWNER_CONFIRMATION
+#   dispute     an application or a field -> CONFLICTED with an owner conflict that only the owner resolves (D-9)
+#   retract     an application, a field, or one message's evidence (the rest of the record stays, D-10)
+#   quarantine  one message is a test email: intake refuses it and every view hides it (CI-3)
+#   revoke      an earlier correction (the rollback of a correction)
+#
+# Three kinds of knowledge stay apart (D-4..D-7): a received message is OBSERVED evidence; a model-classified stage,
+# role or company is INFERRED; an owner confirmation is USER_ASSERTED; VERIFIED needs an `EXTERNAL:` reference.
+# ============================================================================
+
+CC_PURPOSE = "OWNER_CAREER_CORRECTION"
+CC_IDENTITY = ("OWNER_CAREER_CORRECTION", "lilith.core.career", "correction.batch")
+CC_VALUE_SCHEMA = "CareerCorrectionBatchV1"
+CC_DOC_PROTOCOL = "LILITH_CAREER_CORRECTION_BATCH"
+CC_ACTIONS = ("confirm", "dispute", "retract", "quarantine", "revoke")
+CC_FIELDS = {"stage": "status", "role": "role", "company": "company"}      # correction field -> world predicate
+CC_TARGET_ACTIONS = {
+    "application": frozenset({"confirm", "dispute", "retract"}),
+    "field": frozenset({"confirm", "dispute", "retract"}),
+    "message": frozenset({"retract", "quarantine"}),
+    "correction": frozenset({"revoke"}),
+}
+CC_STATE = {"confirm": "CONFIRMED", "dispute": "DISPUTED", "retract": "RETRACTED", "quarantine": "QUARANTINED"}
+CC_HIDING = frozenset({"RETRACTED", "QUARANTINED"})
+CC_MAX_TARGETS = 50
+CC_TTL_HOURS = 72
+CC_OWNER_SOURCE = "OWNER_CONFIRMATION"
+CC_PROJECTION_SOURCE = "CORRECTED_PROJECTION"
+CC_CLASSIFIER_SOURCE = "CAREER_CLASSIFIER"
+CC_ENTITY = "career.application"
+_CC_APP_REF = re.compile(r"[1-9][0-9]{0,17}\Z")
+_CC_MESSAGE_REF = re.compile(r"[\x21-\x7e]{1,200}\Z")
+_CC_CORRECTION_REF = re.compile(r"wco\.[0-9a-f]{24}\Z")
+_CC_PROPOSAL_ID = re.compile(r"wcp\.[0-9a-f]{24}\Z")
+
+# CI-2 installs the owner-evidence verifier here (an object with verify / reserve / confirm / abandon). While it is
+# None every apply is refused: proposals can be made and reviewed, nothing is accepted.
+_cc_authority = None
+_cc_fault = None          # tests only: a callable(point) that raises, to prove an apply rolls back whole
+
+
+class CorrectionRefused(Exception):
+    """A closed refusal; the code never carries career values."""
+
+    def __init__(self, code, status=409):
+        self.code, self.status = code, status
+        super().__init__(code)
+
+
+def _cc_canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _cc_digest(value):
+    return _hashlib.sha256(_cc_canonical(value).encode("ascii")).hexdigest()
+
+
+def _cc_json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def _cc_stamp(moment=None):
+    return (moment or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _cc_col(conn, table, column, prefix=""):
+    """`prefix + column` when the table has it, else NULL: reads stay compatible with an older CRM schema."""
+    try:
+        names = {r[1] for r in conn.execute("PRAGMA table_info(%s)" % table)}
+    except sqlite3.Error:
+        names = set()
+    return prefix + column if column in names else "NULL"
+
+
+def _cc_schema(conn):
+    """Idempotent. Append-only: triggers refuse deleting a correction or a scope, and changing anything in a scope
+    but its revocation."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS world_correction_proposal (
+          proposal_id TEXT PRIMARY KEY, action TEXT NOT NULL, document_json TEXT NOT NULL,
+          payload_digest TEXT NOT NULL, action_digest TEXT NOT NULL, reason TEXT, proposed_by TEXT NOT NULL,
+          created_at TEXT NOT NULL, expires_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING',
+          correction_id TEXT);
+        CREATE TABLE IF NOT EXISTS world_correction (
+          correction_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL UNIQUE, action TEXT NOT NULL,
+          evidence_id TEXT NOT NULL UNIQUE, evidence_digest TEXT NOT NULL, authority_json TEXT NOT NULL,
+          revision INTEGER NOT NULL, applied_at TEXT NOT NULL, snapshot_json TEXT NOT NULL, revoked_by TEXT);
+        CREATE TABLE IF NOT EXISTS world_correction_scope (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, correction_id TEXT NOT NULL, scope_kind TEXT NOT NULL,
+          scope_ref TEXT NOT NULL, field TEXT, state TEXT NOT NULL, value_json TEXT, created_at TEXT NOT NULL,
+          revoked_at TEXT, revoked_by TEXT);
+        CREATE INDEX IF NOT EXISTS ix_wcs_ref ON world_correction_scope(scope_kind, scope_ref);
+        CREATE TABLE IF NOT EXISTS world_correction_revision (
+          id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS wc_no_delete BEFORE DELETE ON world_correction
+          BEGIN SELECT RAISE(ABORT, 'world_correction is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS wcs_no_delete BEFORE DELETE ON world_correction_scope
+          BEGIN SELECT RAISE(ABORT, 'world_correction_scope is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS wcs_frozen BEFORE UPDATE OF correction_id, scope_kind, scope_ref, field, state,
+          value_json, created_at ON world_correction_scope
+          BEGIN SELECT RAISE(ABORT, 'world_correction_scope rows are frozen'); END;
+        """
+    )
+
+
+class _CCIndex:
+    """The active (unrevoked) correction scopes, loaded once per request."""
+
+    def __init__(self, revision=0, rows=()):
+        self.revision = revision
+        self.apps, self.messages, self.fields = {}, {}, {}
+        for cid, kind, ref, field, state, value_json in rows:
+            if kind == "application":
+                self.apps[ref] = (state, cid)
+            elif kind == "message":
+                self.messages[ref] = (state, cid)
+            elif kind == "field":
+                self.fields[(ref, field)] = (state, json.loads(value_json) if value_json else None, cid)
+
+    @property
+    def empty(self):
+        return not (self.apps or self.messages or self.fields)
+
+    def app(self, app_id):
+        return self.apps.get(str(app_id), (None, None))
+
+    def field(self, app_id, field):
+        return self.fields.get((str(app_id), field), (None, None, None))
+
+    def message_hidden(self, message_id):
+        return self.messages.get(message_id, (None, None))[0] in CC_HIDING
+
+    def hiding_message_cid(self):
+        return next((c for _m, (s, c) in sorted(self.messages.items()) if s in CC_HIDING), None)
+
+
+def _cc_index(conn):
+    try:
+        rev = conn.execute("SELECT revision FROM world_correction_revision WHERE id = 1").fetchone()
+        rows = conn.execute("SELECT correction_id, scope_kind, scope_ref, field, state, value_json FROM"
+                            " world_correction_scope WHERE revoked_at IS NULL ORDER BY id").fetchall()
+    except sqlite3.OperationalError:          # no correction was ever made on this store
+        return _CCIndex()
+    return _CCIndex(rev[0] if rev else 0, [tuple(r) for r in rows])
+
+
+def _cc_activities(conn, app_id):
+    return [tuple(r) for r in conn.execute(
+        "SELECT id, activity_type, source_message_id, title, occurred_at FROM career_activities"
+        " WHERE application_id = ? ORDER BY id", (app_id,)).fetchall()]
+
+
+def _cc_projection(conn, idx, app_id, raw_stage):
+    """None when the owner's corrections hide the application; else (stage, hidden message count, visible activities
+    or None when none is hidden). With no hidden message the stored stage stands unchanged. Otherwise the stage is
+    replayed from the visible messages with the intake's own advance rule, so a retracted message no longer moves the
+    stage (D-10)."""
+    if idx.app(app_id)[0] in CC_HIDING:
+        return None
+    if not idx.messages:
+        return raw_stage, 0, None
+    acts = _cc_activities(conn, app_id)
+    visible = [a for a in acts if not idx.message_hidden(a[2])]
+    if len(visible) == len(acts):
+        return raw_stage, 0, None
+    if not visible:
+        return None
+    stage = None
+    for a in visible:
+        if stage is None or _career_should_advance(stage, a[1]):
+            stage = a[1]
+    return stage, len(acts) - len(visible), visible
+
+
+def _cc_app_view(conn, idx, app_id, raw_stage, raw_role, raw_company):
+    """The corrected application as every consumer sees it, or None when hidden. Labels per field:
+    interpreted (model classified), you_confirmed, disputed, retracted."""
+    proj = _cc_projection(conn, idx, app_id, raw_stage)
+    if proj is None:
+        return None
+    app_state = idx.app(app_id)[0]
+    values = {"stage": proj[0], "role": raw_role, "company": raw_company}
+    labels = {}
+    for field in CC_FIELDS:
+        state, value, _cid = idx.field(app_id, field)
+        if state == "CONFIRMED":
+            values[field], labels[field] = value, "you_confirmed"
+        elif state == "RETRACTED":
+            values[field], labels[field] = None, "retracted"
+        elif state == "DISPUTED" or app_state == "DISPUTED":
+            labels[field] = "disputed"
+        else:
+            labels[field] = "interpreted"
+    return {"values": values, "labels": labels, "state": app_state, "hidden_messages": proj[1], "visible": proj[2]}
+
+
+def _cc_hidden_app_ids(conn, idx):
+    """Application ids every consumer must hide."""
+    hidden = {int(a) for a, (state, _c) in idx.apps.items() if state in CC_HIDING}
+    mids = [m for m, (state, _c) in idx.messages.items() if state in CC_HIDING]
+    for i in range(0, len(mids), 500):
+        chunk = mids[i:i + 500]
+        for (app_id,) in conn.execute("SELECT DISTINCT application_id FROM career_activities WHERE"
+                                      " source_message_id IN (%s)" % ",".join("?" * len(chunk)), chunk).fetchall():
+            if app_id not in hidden and _cc_projection(conn, idx, app_id, None) is None:
+                hidden.add(app_id)
+    return hidden
+
+
+def _cc_corrected_pipeline(conn, idx):
+    """(total, {stage: count}) over the corrected applications."""
+    total, pipeline = 0, {}
+    for app_id, stage, role, company in conn.execute(
+            "SELECT ja.id, ja.stage, ja.role_title, c.name FROM job_applications ja"
+            " LEFT JOIN companies c ON c.id = ja.company_id").fetchall():
+        view = _cc_app_view(conn, idx, app_id, stage, role, company)
+        if view is None:
+            continue
+        total += 1
+        s = view["values"]["stage"]
+        if s is not None:
+            pipeline[s] = pipeline.get(s, 0) + 1
+    return total, pipeline
+
+
+def _cc_ro_index():
+    """The active scopes for a read route, from a read-only connection; empty when nothing was ever corrected."""
+    try:
+        conn = _world_ro_conn()
+    except sqlite3.Error:
+        return _CCIndex()
+    try:
+        return _cc_index(conn)
+    except sqlite3.Error:
+        return _CCIndex()
+    finally:
+        conn.close()
+
+
+# ---- proposals --------------------------------------------------------------------------------------------------
+
+def _cc_target(action, raw):
+    if not isinstance(raw, dict):
+        raise CorrectionRefused("INVALID_TARGET", 400)
+    kind, ref = raw.get("kind"), raw.get("ref")
+    if kind not in CC_TARGET_ACTIONS or action not in CC_TARGET_ACTIONS[kind]:
+        raise CorrectionRefused("ACTION_NOT_ALLOWED_FOR_TARGET", 400)
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        ref = str(ref)
+    pattern = {"application": _CC_APP_REF, "field": _CC_APP_REF, "message": _CC_MESSAGE_REF,
+               "correction": _CC_CORRECTION_REF}[kind]
+    if not (isinstance(ref, str) and pattern.fullmatch(ref)):
+        raise CorrectionRefused("INVALID_TARGET_REF", 400)
+    out, allowed = {"kind": kind, "ref": ref}, {"kind", "ref"}
+    if kind == "field":
+        field = raw.get("field")
+        if field not in CC_FIELDS:
+            raise CorrectionRefused("INVALID_FIELD", 400)
+        out["field"], allowed = field, allowed | {"field"}
+        if action == "confirm":
+            value = raw.get("value")
+            if not (isinstance(value, str) and value.strip() and len(value) <= 500):
+                raise CorrectionRefused("INVALID_FIELD_VALUE", 400)
+            if field == "stage" and value.strip() not in CAREER_VALID_STAGES:
+                raise CorrectionRefused("INVALID_STAGE", 400)
+            out["value"], allowed = value.strip(), allowed | {"value"}
+    if set(raw) - allowed:
+        raise CorrectionRefused("UNEXPECTED_TARGET_FIELD", 400)
+    return out
+
+
+_CC_ACTIVITY_REF = re.compile(r"activity:([1-9][0-9]{0,17})\Z")
+
+
+def _cc_resolve_activity_refs(conn, raw):
+    """A message target may name the career activity it produced (`activity:<id>`), so a review screen never needs
+    the raw message id; it is resolved here, once, and the proposal stores the message id itself."""
+    if not isinstance(raw, list):
+        return raw
+    out = []
+    for t in raw:
+        m = _CC_ACTIVITY_REF.fullmatch(t.get("ref") or "") if isinstance(t, dict) and t.get("kind") == "message"             and isinstance(t.get("ref"), str) else None
+        if m is None:
+            out.append(t)
+            continue
+        row = conn.execute("SELECT %s FROM career_activities WHERE id = ?"
+                           % _cc_col(conn, "career_activities", "source_message_id"), (int(m.group(1)),)).fetchone()
+        if row is None or not row[0]:
+            raise CorrectionRefused("UNKNOWN_TARGET", 404)
+        out.append({**t, "ref": row[0]})
+    return out
+
+
+def _cc_target_key(t):
+    return "%s:%s" % (t["kind"], t["ref"]) + (":" + t["field"] if t.get("field") else "")
+
+
+def _cc_targets(action, raw):
+    if action not in CC_ACTIONS:
+        raise CorrectionRefused("INVALID_ACTION", 400)
+    if not (isinstance(raw, list) and 0 < len(raw) <= CC_MAX_TARGETS):
+        raise CorrectionRefused("INVALID_TARGET_LIST", 400)
+    targets = [_cc_target(action, t) for t in raw]
+    keys = [_cc_target_key(t) for t in targets]
+    if len(set(keys)) != len(keys):
+        raise CorrectionRefused("DUPLICATE_TARGET", 400)
+    apps = {t["ref"] for t in targets if t["kind"] == "application"}
+    if any(t["kind"] == "field" and t["ref"] in apps for t in targets):
+        raise CorrectionRefused("OVERLAPPING_TARGETS", 400)
+    return sorted(targets, key=_cc_target_key)
+
+
+def _cc_scopes_for(conn, kind, ref):
+    return [tuple(r) for r in conn.execute(
+        "SELECT correction_id, field, state FROM world_correction_scope WHERE scope_kind = ? AND scope_ref = ?"
+        " AND revoked_at IS NULL ORDER BY id", (kind, ref)).fetchall()]
+
+
+def _cc_fingerprint(conn, target):
+    """The exact state of a target the owner reviews; any change before apply makes the approval stale."""
+    kind, ref = target["kind"], target["ref"]
+    if kind in ("application", "field"):
+        row = conn.execute("SELECT stage, role_title, company_id, status FROM job_applications WHERE id = ?",
+                           (int(ref),)).fetchone()
+        acts = [(a[0], a[2]) for a in _cc_activities(conn, int(ref))] if row else []
+        state = {"application": list(row) if row else None, "activities": acts,
+                 "scopes": _cc_scopes_for(conn, "application", ref) + _cc_scopes_for(conn, "field", ref)
+                 + [s for _id, m in acts for s in _cc_scopes_for(conn, "message", m or "")]}
+    elif kind == "message":
+        state = {"activities": [tuple(r) for r in conn.execute(
+            "SELECT id, application_id FROM career_activities WHERE source_message_id = ? ORDER BY id",
+            (ref,)).fetchall()], "scopes": _cc_scopes_for(conn, "message", ref)}
+    else:
+        row = conn.execute("SELECT action, revoked_by FROM world_correction WHERE correction_id = ?", (ref,)).fetchone()
+        state = {"correction": list(row) if row else None,
+                 "scopes": [tuple(r) for r in conn.execute(
+                     "SELECT scope_kind, scope_ref, field, state, revoked_at FROM world_correction_scope"
+                     " WHERE correction_id = ? ORDER BY id", (ref,)).fetchall()]}
+    return _cc_digest({"target": target, "state": state})
+
+
+def _cc_check_target(conn, idx, action, target):
+    """Refuse a target that does not exist or already carries a correction (revoke it first: approvals are ordered)."""
+    kind, ref = target["kind"], target["ref"]
+    if kind in ("application", "field"):
+        if conn.execute("SELECT 1 FROM job_applications WHERE id = ?", (int(ref),)).fetchone() is None:
+            raise CorrectionRefused("UNKNOWN_TARGET", 404)
+        app_state = idx.app(ref)[0]
+        if kind == "application" and app_state is not None:
+            raise CorrectionRefused("TARGET_ALREADY_CORRECTED")
+        if kind == "field" and (app_state in CC_HIDING or app_state == "DISPUTED"
+                                or idx.field(ref, target["field"])[0] is not None):
+            raise CorrectionRefused("TARGET_ALREADY_CORRECTED")
+    elif kind == "message":
+        if ref in idx.messages:
+            raise CorrectionRefused("TARGET_ALREADY_CORRECTED")
+        if action == "retract" and conn.execute("SELECT 1 FROM career_activities WHERE source_message_id = ?",
+                                                (ref,)).fetchone() is None:
+            raise CorrectionRefused("UNKNOWN_TARGET", 404)
+    else:
+        row = conn.execute("SELECT action, revoked_by FROM world_correction WHERE correction_id = ?", (ref,)).fetchone()
+        if row is None:
+            raise CorrectionRefused("UNKNOWN_TARGET", 404)
+        if row[0] == "revoke":
+            raise CorrectionRefused("REVOKE_OF_REVOKE", 400)
+        if row[1] is not None:
+            raise CorrectionRefused("TARGET_ALREADY_CORRECTED")
+
+
+def _cc_revision(conn):
+    try:
+        row = conn.execute("SELECT revision FROM world_correction_revision WHERE id = 1").fetchone()
+    except sqlite3.OperationalError:
+        return 0
+    return row[0] if row else 0
+
+
+def _cc_action_wire(document):
+    """The frozen action the owner approves with the signer (`career_correction.CareerCorrectionActionV1`
+    in the signer's wire shape). Derived only from the stored document, never from a caller."""
+    return {"schemaVersion": 1, "actorRefId": document["proposalId"], "operation": "SUPERSEDE",
+            "memoryClass": CC_IDENTITY[0], "subjectNamespace": CC_IDENTITY[1], "subjectKey": CC_IDENTITY[2],
+            "valueSchema": CC_VALUE_SCHEMA, "payloadDigest": _cc_digest(document),
+            "expectedActiveRevisionId": "wcr.%d" % document["baseRevision"], "restoreRevisionId": None,
+            "purpose": CC_PURPOSE}
+
+
+def _cc_affected_apps(conn, targets):
+    apps = set()
+    for t in targets:
+        if t["kind"] in ("application", "field"):
+            apps.add(int(t["ref"]))
+        elif t["kind"] == "message":
+            apps.update(r[0] for r in conn.execute("SELECT DISTINCT application_id FROM career_activities"
+                                                   " WHERE source_message_id = ?", (t["ref"],)).fetchall())
+        else:
+            scoped = [{"kind": k, "ref": r} for k, r in conn.execute(
+                "SELECT scope_kind, scope_ref FROM world_correction_scope WHERE correction_id = ?",
+                (t["ref"],)).fetchall()]
+            apps.update(_cc_affected_apps(conn, scoped))
+    return sorted(apps)
+
+
+def _cc_index_after(conn, idx, action, targets, cid="wco.preview"):
+    """The index as it will be once this batch applies (for the dry run)."""
+    after = _CCIndex(idx.revision + 1)
+    after.apps, after.messages, after.fields = dict(idx.apps), dict(idx.messages), dict(idx.fields)
+    if action == "revoke":
+        for t in targets:
+            for kind, ref, field in conn.execute("SELECT scope_kind, scope_ref, field FROM world_correction_scope"
+                                                 " WHERE correction_id = ? AND revoked_at IS NULL",
+                                                 (t["ref"],)).fetchall():
+                if kind == "application":
+                    after.apps.pop(ref, None)
+                elif kind == "message":
+                    after.messages.pop(ref, None)
+                else:
+                    after.fields.pop((ref, field), None)
+        return after
+    state = CC_STATE[action]
+    for t in targets:
+        if t["kind"] == "application":
+            after.apps[t["ref"]] = (state, cid)
+        elif t["kind"] == "message":
+            after.messages[t["ref"]] = (state, cid)
+        else:
+            after.fields[(t["ref"], t["field"])] = (state, t.get("value"), cid)
+    return after
+
+
+def _cc_app_summary(conn, idx, app_id):
+    row = conn.execute("SELECT ja.stage, ja.role_title, c.name FROM job_applications ja LEFT JOIN companies c"
+                       " ON c.id = ja.company_id WHERE ja.id = ?", (app_id,)).fetchone()
+    if row is None:
+        return None
+    view = _cc_app_view(conn, idx, app_id, row[0], row[1], row[2])
+    if view is None:
+        return {"visible": False}
+    acts = view["visible"] if view["visible"] is not None else _cc_activities(conn, app_id)
+    return {"visible": True, "state": view["state"], "values": view["values"], "labels": view["labels"],
+            "activity_records": len(acts)}
+
+
+def _cc_world_lifecycle(summary, field):
+    if not summary or not summary["visible"] or summary["labels"][field] == "retracted":
+        return "SUPERSEDED"
+    return "CONFLICTED" if summary["labels"][field] == "disputed" else "ACTIVE"
+
+
+def _cc_preview(conn, idx, action, targets):
+    """A dry run: every affected record, before and after, in each consumer. Changes nothing."""
+    after = _cc_index_after(conn, idx, action, targets)
+    out = []
+    for app_id in _cc_affected_apps(conn, targets):
+        before, now = _cc_app_summary(conn, idx, app_id), _cc_app_summary(conn, after, app_id)
+        shown = bool((now or {}).get("visible"))
+        world = []
+        for field, pred in CC_FIELDS.items():
+            key = _world_key(CC_ENTITY, str(app_id), pred)
+            if conn.execute("SELECT 1 FROM world_belief WHERE key = ?", (key,)).fetchone() is not None:
+                world.append({"key": key, "before": _cc_world_lifecycle(before, field),
+                              "after": _cc_world_lifecycle(now, field)})
+        out.append({"application_id": app_id, "before": before, "after": now,
+                    "consumers": {"career": "shown" if shown else "hidden",
+                                  "archive_records": (now or {}).get("activity_records", 0) if shown else 0,
+                                  "atlas_timeline": "shown" if shown else "hidden",
+                                  "world_model": world, "router_grounding": "reads world_model and career",
+                                  "learning": "shown" if shown else "hidden"}})
+    return out
+
+
+def _cc_proposer():
+    credential, _tag = _request_client.get()
+    if credential is not None:
+        return "agent:%s" % (_client_scope(credential) or "unknown")
+    return "write-token"
+
+
+@app.post("/os/world/corrections/proposals")
+def post_world_correction_proposal(payload: dict = _Body(default=None), x_lilith_os_write: str = _Header(default=None)):
+    """Propose a correction batch. Creates a PENDING proposal and returns the exact document and frozen action the
+    owner approves with the signer, plus a dry run. Proposing is not approving (D-13): no belief or view changes."""
+    _require_write_auth(x_lilith_os_write)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    reason = payload.get("reason")
+    if reason is not None and not (isinstance(reason, str) and len(reason) <= 500):
+        raise HTTPException(status_code=400, detail="reason must be at most 500 characters")
+    action = payload.get("action")
+    if not Path(DB).is_file():   # never create the store
+        raise HTTPException(status_code=503, detail="CORRECTION_STORE_UNAVAILABLE")
+    conn = _career_conn()
+    conn.row_factory = sqlite3.Row
+    try:
+        try:
+            targets = _cc_targets(action, _cc_resolve_activity_refs(conn, payload.get("targets")))
+            _cc_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            idx = _cc_index(conn)
+            for t in targets:
+                _cc_check_target(conn, idx, action, t)
+            now = datetime.now(timezone.utc)
+            created, expires = _cc_stamp(now), _cc_stamp(now + timedelta(hours=CC_TTL_HOURS))
+            base = _cc_revision(conn)
+            pid = "wcp." + _cc_digest({"action": action, "targets": targets, "base": base, "at": created})[:24]
+            document = {"protocol": CC_DOC_PROTOCOL, "schemaVersion": 1, "proposalId": pid, "action": action,
+                        "targets": targets, "expected": {_cc_target_key(t): _cc_fingerprint(conn, t) for t in targets},
+                        "baseRevision": base, "createdAt": created, "expiresAt": expires}
+            wire = _cc_action_wire(document)
+            if conn.execute("SELECT 1 FROM world_correction_proposal WHERE proposal_id = ?", (pid,)).fetchone() is None:
+                conn.execute(
+                    "INSERT INTO world_correction_proposal (proposal_id, action, document_json, payload_digest,"
+                    " action_digest, reason, proposed_by, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (pid, action, _cc_canonical(document), wire["payloadDigest"], _cc_digest(wire), reason,
+                     _cc_proposer(), created, expires))
+            preview = _cc_preview(conn, idx, action, targets)
+            conn.execute("COMMIT")
+        except CorrectionRefused as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise HTTPException(status_code=exc.status, detail=exc.code)
+        return {"proposal_id": pid, "status": "PENDING", "document": document, "action": wire,
+                "action_digest": _cc_digest(wire), "preview": preview}
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="CORRECTION_STORE_UNAVAILABLE")
+    finally:
+        conn.close()
+
+
+def _cc_proposal_wire(conn, row, idx=None):
+    document = json.loads(row["document_json"])
+    status = row["status"]
+    if status == "PENDING" and _cc_stamp() >= row["expires_at"]:
+        status = "EXPIRED"
+    out = {"proposal_id": row["proposal_id"], "action": row["action"], "status": status, "reason": row["reason"],
+           "proposed_by": row["proposed_by"], "created_at": row["created_at"], "expires_at": row["expires_at"],
+           "correction_id": row["correction_id"], "document": document, "action_wire": _cc_action_wire(document),
+           "action_digest": row["action_digest"]}
+    if idx is not None and status == "PENDING":
+        targets = document["targets"]
+        out["stale"] = (document["baseRevision"] != idx.revision
+                        or any(_cc_fingerprint(conn, t) != document["expected"][_cc_target_key(t)] for t in targets))
+        out["preview"] = _cc_preview(conn, idx, document["action"], targets)
+    return out
+
+
+@app.get("/os/world/corrections/review")
+def get_world_corrections(status: str = None, limit: int = 100):
+    """Proposals (newest first) and applied corrections, with the current correction revision."""
+    limit = max(1, min(int(limit), 500))
+    try:
+        conn = _world_ro_conn()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="CORRECTION_STORE_UNAVAILABLE")
+    try:
+        idx = _cc_index(conn)
+        try:
+            rows = conn.execute("SELECT * FROM world_correction_proposal ORDER BY created_at DESC, proposal_id"
+                                " LIMIT ?", (limit,)).fetchall()
+            applied = conn.execute("SELECT correction_id, proposal_id, action, revision, applied_at, revoked_by"
+                                   " FROM world_correction ORDER BY revision DESC LIMIT ?", (limit,)).fetchall()
+        except sqlite3.OperationalError:
+            rows, applied = [], []
+        proposals = [_cc_proposal_wire(conn, r, idx) for r in rows]
+        if status:
+            proposals = [p for p in proposals if p["status"] == status.upper()]
+        return {"revision": idx.revision, "proposals": proposals, "corrections": [dict(r) for r in applied],
+                "authority_available": _cc_authority is not None}
+    finally:
+        conn.close()
+
+
+@app.get("/os/world/corrections/revision")
+def get_world_correction_revision():
+    """The correction revision; every corrected view changes exactly when this does."""
+    return {"revision": _cc_ro_index().revision}
+
+
+@app.get("/os/world/corrections/proposals/{proposal_id}")
+def get_world_correction_proposal(proposal_id: str):
+    if not _CC_PROPOSAL_ID.fullmatch(proposal_id or ""):
+        raise HTTPException(status_code=404, detail="UNKNOWN_PROPOSAL")
+    conn = _world_ro_conn()
+    try:
+        try:
+            row = conn.execute("SELECT * FROM world_correction_proposal WHERE proposal_id = ?",
+                               (proposal_id,)).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row is None:
+            raise HTTPException(status_code=404, detail="UNKNOWN_PROPOSAL")
+        return _cc_proposal_wire(conn, row, _cc_index(conn))
+    finally:
+        conn.close()
+
+
+# ---- apply ------------------------------------------------------------------------------------------------------
+
+def _cc_belief_row(conn, key):
+    return conn.execute("SELECT * FROM world_belief WHERE key = ?", (key,)).fetchone()
+
+
+def _cc_fault_point(point):
+    if _cc_fault is not None:
+        _cc_fault(point)
+
+
+def _cc_hide(conn, row, cid, reason, now):
+    """Lifecycle SUPERSEDED; the belief's live evidence is kept and flagged (never deleted). Notes name the correction
+    so a revoke restores exactly what it hid."""
+    conn.execute("UPDATE world_belief_evidence SET superseded = 1, note = COALESCE(note, '') || ?"
+                 " WHERE belief_key = ? AND superseded = 0", (" [owner_hidden:%s]" % cid, row["key"]))
+    conn.execute("UPDATE world_belief SET lifecycle_state = 'SUPERSEDED', updated_at = ?, revision = revision + 1"
+                 " WHERE key = ?", (now, row["key"]))
+    _world_trace(conn, cid, row["key"], now, row["lifecycle_state"], "SUPERSEDED", row["epistemic_state"],
+                 row["epistemic_state"], row["confidence"], row["confidence_basis"], "OWNER_CORRECTION", reason)
+
+
+def _cc_sync_dispute(conn, key, dispute_cid, now):
+    """Exactly the active owner dispute stays open on the key; other owner disputes are resolved (they were revoked)."""
+    conn.execute("UPDATE world_belief_conflict SET resolved_at = ? WHERE belief_key = ? AND resolved_at IS NULL"
+                 " AND reason LIKE 'owner_disputed:%' AND reason != ?", (now, key, "owner_disputed:%s" % dispute_cid))
+    if dispute_cid:
+        conn.execute("INSERT OR IGNORE INTO world_belief_conflict (belief_key, conflict_ref, detected_at, reason)"
+                     " VALUES (?,?,?,?)", (key, "owner:%s" % dispute_cid, now, "owner_disputed:%s" % dispute_cid))
+
+
+def _cc_open_conflicts(conn, key):
+    return conn.execute("SELECT COUNT(*) FROM world_belief_conflict WHERE belief_key = ? AND resolved_at IS NULL",
+                        (key,)).fetchone()[0]
+
+
+def _cc_write(conn, row, key, app_id, pred, value, epistemic, lifecycle, source_class, cid, reason, now):
+    """Set one belief to (value, epistemic, lifecycle), with an evidence row when the value or epistemic changes."""
+    vjson = _cc_json(value)
+    if row is not None and (row["value_json"], row["epistemic_state"], row["lifecycle_state"]) == (
+            vjson, epistemic, lifecycle):
+        return False
+    if row is None or (row["value_json"], row["epistemic_state"]) != (vjson, epistemic):
+        conn.execute(
+            "INSERT INTO world_belief_evidence (belief_key, source_class, source_id, source_type, correlation_id,"
+            " value_json, epistemic_state, confidence, observed_at, ingested_at, origin_ref, note, superseded)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)",
+            (key, source_class, cid, "career.correction", cid, vjson, epistemic, _EPI_BASE[epistemic], None, now,
+             "world_corrections/%s" % cid, reason))
+    conf, tier, basis = _world_confidence(epistemic, 0, lifecycle)
+    if row is None:
+        conn.execute(
+            "INSERT INTO world_belief (key, entity_type, entity_id, predicate, value_json, lifecycle_state,"
+            " epistemic_state, confidence, confidence_tier, confidence_basis, observed_at, created_at, updated_at,"
+            " expires_at, revision) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,1)",
+            (key, CC_ENTITY, str(app_id), pred, vjson, lifecycle, epistemic, conf, tier, basis, None, now, now))
+        _world_trace(conn, cid, key, now, None, lifecycle, None, epistemic, conf, basis, source_class, reason)
+        return True
+    conn.execute("UPDATE world_belief SET value_json = ?, lifecycle_state = ?, epistemic_state = ?, confidence = ?,"
+                 " confidence_tier = ?, confidence_basis = ?, updated_at = ?, revision = revision + 1 WHERE key = ?",
+                 (vjson, lifecycle, epistemic, conf, tier, basis, now, key))
+    _world_trace(conn, cid, key, now, row["lifecycle_state"], lifecycle, row["epistemic_state"], epistemic, conf,
+                 basis, source_class, reason)
+    return True
+
+
+def _cc_refresh(conn, idx, app_id, cid, reason, now):
+    """Bring one application's World Model beliefs in line with the corrected projection. Deterministic and
+    idempotent: the same scopes always give the same beliefs. Never invents a belief ingestion did not create,
+    except the owner's own confirmations."""
+    raw = conn.execute("SELECT ja.stage, ja.role_title, c.name FROM job_applications ja LEFT JOIN companies c"
+                       " ON c.id = ja.company_id WHERE ja.id = ?", (app_id,)).fetchone()
+    if raw is None:
+        return
+    view = _cc_app_view(conn, idx, app_id, raw[0], raw[1], raw[2])
+    app_state, app_cid = idx.app(app_id)
+    for field, pred in CC_FIELDS.items():
+        key = _world_key(CC_ENTITY, str(app_id), pred)
+        row = _cc_belief_row(conn, key)
+        fstate, fvalue, fcid = idx.field(app_id, field)
+        if view is None or fstate == "RETRACTED":
+            if row is not None and row["lifecycle_state"] != "SUPERSEDED":
+                _cc_hide(conn, row, cid, reason, now)
+            continue
+        if row is None and fstate != "CONFIRMED":
+            continue
+        dispute_cid = app_cid if app_state == "DISPUTED" else fcid if fstate == "DISPUTED" else None
+        _cc_sync_dispute(conn, key, dispute_cid, now)
+        if fstate != "CONFIRMED":
+            conn.execute("UPDATE world_belief_conflict SET resolved_at = ? WHERE belief_key = ? AND resolved_at IS NULL"
+                         " AND reason LIKE 'owner_confirmation_contradicted:%'", (now, key))
+        lifecycle = "CONFLICTED" if _cc_open_conflicts(conn, key) else "ACTIVE"
+        if fstate == "CONFIRMED":
+            value, epistemic, source = fvalue, "USER_ASSERTED", CC_OWNER_SOURCE
+        elif dispute_cid:
+            value, epistemic, source = json.loads(row["value_json"]), row["epistemic_state"], CC_PROJECTION_SOURCE
+        else:
+            value, epistemic, source = view["values"][field], "INFERRED", CC_PROJECTION_SOURCE
+            if value is None:
+                continue
+            if row["value_json"] == _cc_json(value) and row["epistemic_state"] != "USER_ASSERTED":
+                epistemic = row["epistemic_state"]
+        _cc_write(conn, row, key, app_id, pred, value, epistemic, lifecycle, source, cid, reason, now)
+    key = _world_key(CC_ENTITY, str(app_id), "last_activity")
+    row = _cc_belief_row(conn, key)
+    if row is not None:
+        if view is None and row["lifecycle_state"] != "SUPERSEDED":
+            _cc_hide(conn, row, cid, reason, now)
+        elif view is not None and row["lifecycle_state"] == "SUPERSEDED":
+            _cc_write(conn, row, key, app_id, "last_activity", json.loads(row["value_json"]), row["epistemic_state"],
+                      "ACTIVE", CC_PROJECTION_SOURCE, cid, reason, now)
+    key = _world_key(CC_ENTITY, str(app_id), "genuine")
+    row = _cc_belief_row(conn, key)
+    if app_state == "CONFIRMED" and view is not None:
+        _cc_write(conn, row, key, app_id, "genuine", True, "USER_ASSERTED", "ACTIVE", CC_OWNER_SOURCE, cid, reason, now)
+    elif row is not None and row["lifecycle_state"] != "SUPERSEDED":
+        _cc_hide(conn, row, cid, reason, now)
+
+
+def _cc_message_evidence(conn, message_id):
+    """World evidence origins that came from one message's career events."""
+    return ["career_events/%s" % r[0] for r in conn.execute(
+        "SELECT id FROM career_events WHERE json_extract(payload_json, '$.message_id') = ?", (message_id,)).fetchall()]
+
+
+def _cc_apply_locked(conn, proposal, document, verified, now):
+    """Inside BEGIN IMMEDIATE. Every step is part of one transaction: a failure anywhere leaves nothing behind."""
+    if _cc_revision(conn) != document["baseRevision"]:
+        raise CorrectionRefused("REVISION_MOVED")
+    action, targets = document["action"], document["targets"]
+    for t in targets:
+        if _cc_fingerprint(conn, t) != document["expected"][_cc_target_key(t)]:
+            raise CorrectionRefused("STALE_TARGET")
+    cid = "wco." + _hashlib.sha256(("%s|%s" % (proposal["proposal_id"], verified["evidenceId"]))
+                                   .encode("utf-8")).hexdigest()[:24]
+    revision = document["baseRevision"] + 1
+    apps = _cc_affected_apps(conn, targets)
+    snapshot = {"beliefs": [dict(r) for r in conn.execute(
+        "SELECT key, value_json, lifecycle_state, epistemic_state, revision FROM world_belief WHERE entity_type = ?"
+        " AND entity_id IN (%s) ORDER BY key" % ",".join("?" * len(apps)),
+        [CC_ENTITY] + [str(a) for a in apps]).fetchall()] if apps else []}
+    conn.execute("INSERT INTO world_correction (correction_id, proposal_id, action, evidence_id, evidence_digest,"
+                 " authority_json, revision, applied_at, snapshot_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                 (cid, proposal["proposal_id"], action, verified["evidenceId"], verified["evidenceDigest"],
+                  _cc_canonical(verified.get("facts") or {}), revision, now, _cc_canonical(snapshot)))
+    _cc_fault_point("after_correction_row")
+    if action == "revoke":
+        for t in targets:
+            conn.execute("UPDATE world_correction_scope SET revoked_at = ?, revoked_by = ? WHERE correction_id = ?"
+                         " AND revoked_at IS NULL", (now, cid, t["ref"]))
+            conn.execute("UPDATE world_correction SET revoked_by = ? WHERE correction_id = ?", (cid, t["ref"]))
+            conn.execute("UPDATE world_belief_evidence SET superseded = 0 WHERE note LIKE ?",
+                         ("%%[owner_hidden:%s]%%" % t["ref"],))
+            conn.execute("UPDATE world_belief_evidence SET superseded = 1, note = COALESCE(note, '') || ?"
+                         " WHERE origin_ref = ?", (" [owner_revoked:%s]" % cid, "world_corrections/%s" % t["ref"]))
+    else:
+        state = CC_STATE[action]
+        for t in targets:
+            conn.execute("INSERT INTO world_correction_scope (correction_id, scope_kind, scope_ref, field, state,"
+                         " value_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                         (cid, t["kind"], t["ref"], t.get("field"), state,
+                          json.dumps(t["value"]) if "value" in t else None, now))
+            if t["kind"] == "message" and state in CC_HIDING:
+                for origin in _cc_message_evidence(conn, t["ref"]):
+                    conn.execute("UPDATE world_belief_evidence SET superseded = 1, note = COALESCE(note, '') || ?"
+                                 " WHERE origin_ref = ? AND superseded = 0", (" [owner_hidden:%s]" % cid, origin))
+    _cc_fault_point("after_scopes")
+    idx = _cc_index(conn)
+    reason = "owner_%s:%s" % ({"confirm": "confirmed", "dispute": "disputed", "retract": "retracted",
+                                "quarantine": "quarantined", "revoke": "revoked"}[action], cid)
+    for app_id in apps:
+        _cc_refresh(conn, idx, app_id, cid, reason, now)
+    _cc_fault_point("after_beliefs")
+    conn.execute("INSERT INTO world_correction_revision (id, revision, updated_at) VALUES (1, ?, ?)"
+                 " ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at",
+                 (revision, now))
+    conn.execute("UPDATE world_correction_proposal SET status = 'APPLIED', correction_id = ? WHERE proposal_id = ?",
+                 (cid, proposal["proposal_id"]))
+    conn.execute("INSERT INTO os_audit_log (app, action, entity_type, entity_id, actor, confidence, reason,"
+                 " before_json, after_json, reversible, metadata_json) VALUES ('world-model', ?, 'world_correction',"
+                 " ?, 'owner', 1.0, ?, NULL, ?, 1, ?)",
+                 ("correction.%s" % action, cid, reason, _cc_canonical({"targets": targets, "revision": revision}),
+                  _cc_canonical({"proposal_id": proposal["proposal_id"], "evidence_id": verified["evidenceId"]})))
+    _cc_fault_point("after_audit")
+    return {"correction_id": cid, "proposal_id": proposal["proposal_id"], "action": action, "revision": revision,
+            "applications": apps}
+
+
+@app.post("/os/world/corrections/apply")
+def post_world_correction_apply(payload: dict = _Body(default=None), x_lilith_os_write: str = _Header(default=None)):
+    """Apply one PENDING proposal with the owner's signer evidence over its frozen action (ADR-0017 D-12). No agent
+    applies (D-13): a scoped client credential is refused, whatever its scope."""
+    _require_write_auth(x_lilith_os_write)
+    if _request_client.get()[0] is not None:
+        raise HTTPException(status_code=403, detail="CORRECTION_APPROVAL_NOT_AGENT")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    pid, approval = payload.get("proposal_id"), payload.get("approval")
+    if not (isinstance(pid, str) and _CC_PROPOSAL_ID.fullmatch(pid)) or not isinstance(approval, dict):
+        raise HTTPException(status_code=400, detail="proposal_id and approval are required")
+    authority = _cc_authority
+    if authority is None:
+        raise HTTPException(status_code=503, detail="CORRECTION_AUTHORITY_UNAVAILABLE")
+    if not Path(DB).is_file():
+        raise HTTPException(status_code=503, detail="CORRECTION_STORE_UNAVAILABLE")
+    conn = _career_conn()
+    conn.row_factory = sqlite3.Row
+    reserved = None
+    try:
+        _cc_schema(conn)
+        proposal = conn.execute("SELECT * FROM world_correction_proposal WHERE proposal_id = ?", (pid,)).fetchone()
+        if proposal is None:
+            raise CorrectionRefused("UNKNOWN_PROPOSAL", 404)
+        document = json.loads(proposal["document_json"])
+        wire = _cc_action_wire(document)
+        if _cc_digest(wire) != proposal["action_digest"] or wire["payloadDigest"] != proposal["payload_digest"]:
+            raise CorrectionRefused("PROPOSAL_INTEGRITY", 500)
+        verified = authority.verify(wire, approval)            # raises CorrectionRefused; never trusts the caller
+        if proposal["status"] == "APPLIED":
+            done = conn.execute("SELECT * FROM world_correction WHERE proposal_id = ?", (pid,)).fetchone()
+            if done is not None and done["evidence_id"] == verified["evidenceId"]:
+                return {"correction_id": done["correction_id"], "proposal_id": pid, "action": done["action"],
+                        "revision": done["revision"], "replayed": True}
+            raise CorrectionRefused("PROPOSAL_ALREADY_APPLIED")
+        if proposal["status"] != "PENDING" or _cc_stamp() >= proposal["expires_at"]:
+            raise CorrectionRefused("PROPOSAL_EXPIRED", 410)
+        if conn.execute("SELECT 1 FROM world_correction WHERE evidence_id = ?",
+                        (verified["evidenceId"],)).fetchone() is not None:
+            raise CorrectionRefused("EVIDENCE_ALREADY_USED")
+        authority.reserve(verified, pid)                       # signer-side single use, before any effect
+        reserved = verified
+        now = _cc_stamp()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = _cc_apply_locked(conn, proposal, document, verified, now)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        reserved = None
+        result["authority_confirmed"] = bool(authority.confirm(verified, pid, result["correction_id"],
+                                                               result["revision"]))
+        return result
+    except CorrectionRefused as exc:
+        if reserved is not None:
+            authority.abandon(reserved, pid)
+        raise HTTPException(status_code=exc.status, detail=exc.code)
+    except sqlite3.Error:
+        if reserved is not None:
+            authority.abandon(reserved, pid)
+        raise HTTPException(status_code=503, detail="CORRECTION_STORE_UNAVAILABLE")
+    except BaseException:
+        if reserved is not None:               # rolled back: the evidence is released, never half-used
+            authority.abandon(reserved, pid)
+        raise
+    finally:
+        conn.close()
+
+
+# ---- live-ingestion holds (no revival, D-9) ---------------------------------------------------------------------
+
+def _cc_hold(conn, entity_id, predicate, vjson):
+    """How an owner correction governs new evidence for one career belief: None (normal reconciliation), or
+    ("hide" | "dispute" | "contradicts", correction id). Called by _world_reconcile before any rule."""
+    idx = _cc_index(conn)
+    if idx.empty:
+        return None
+    app_state, app_cid = idx.app(entity_id)
+    if app_state in CC_HIDING:
+        return "hide", app_cid
+    if predicate == "genuine":
+        return None
+    try:
+        app_id = int(entity_id)
+    except (TypeError, ValueError):
+        return None
+    proj = _cc_projection(conn, idx, app_id, None)
+    if proj is None:
+        return "hide", idx.hiding_message_cid() or "messages"
+    field = {v: k for k, v in CC_FIELDS.items()}.get(predicate)
+    if field is None:
+        return None
+    fstate, fvalue, fcid = idx.field(app_id, field)
+    if fstate == "RETRACTED":
+        return "hide", fcid
+    if fstate == "CONFIRMED":
+        return None if vjson == _cc_json(fvalue) else ("contradicts", fcid)
+    if fstate == "DISPUTED" or app_state == "DISPUTED":
+        return "dispute", fcid or app_cid
+    if field == "stage" and proj[1] and vjson != _cc_json(proj[0]):
+        return "hide", idx.hiding_message_cid()     # a retracted message no longer moves the stage
+    return None
+
+
+def _cc_held(conn, hold, key, corr, now, source_class, epistemic, row):
+    """Record the held evidence and its trace. The belief does not change, except to show a new conflict."""
+    kind, cid = hold
+    ev_id = conn.execute("SELECT MAX(id) FROM world_belief_evidence WHERE belief_key = ?", (key,)).fetchone()[0]
+    life = row["lifecycle_state"] if row is not None else "SUPERSEDED"
+    epi = row["epistemic_state"] if row is not None else epistemic
+    conf = row["confidence"] if row is not None else 0.0
+    basis = row["confidence_basis"] if row is not None else "owner_correction_holds"
+    if kind == "hide":
+        conn.execute("UPDATE world_belief_evidence SET superseded = 1, note = COALESCE(note, '') || ? WHERE id = ?",
+                     (" [owner_hidden:%s]" % cid, ev_id))
+        _world_trace(conn, corr, key, now, life, life, epi, epi, conf, basis, source_class, "owner_correction_holds")
+        return {"key": key, "action": "noop", "reason": "owner_correction_holds"}
+    if kind == "dispute":
+        _world_trace(conn, corr, key, now, life, life, epi, epi, conf, basis, source_class, "owner_dispute_holds")
+        return {"key": key, "action": "noop", "reason": "owner_dispute_holds"}
+    conn.execute("INSERT OR IGNORE INTO world_belief_conflict (belief_key, conflict_ref, detected_at, reason)"
+                 " VALUES (?,?,?,?)", (key, "evidence:%s" % ev_id, now, "owner_confirmation_contradicted:%s" % cid))
+    new_life = life
+    if row is not None and life != "CONFLICTED":
+        conf, tier, basis = _world_confidence(epi, 0, "CONFLICTED")
+        conn.execute("UPDATE world_belief SET lifecycle_state = 'CONFLICTED', confidence = ?, confidence_tier = ?,"
+                     " confidence_basis = ?, updated_at = ?, revision = revision + 1 WHERE key = ?",
+                     (conf, tier, basis, now, key))
+        new_life = "CONFLICTED"
+    _world_trace(conn, corr, key, now, life, new_life, epi, epi, conf, basis, source_class,
+                 "owner_confirmation_contradicted", conflict=[key])
+    return {"key": key, "action": "conflicted", "reason": "owner_confirmation_contradicted"}
+
+
+def _cc_relabel_career_inferences(conn):
+    """Once per store: model-classified career fields were recorded as OBSERVED; they are interpretations (ADR-0017
+    D-7). Relabels them INFERRED with a trace per belief. Values, lifecycles and history are unchanged."""
+    _ensure_world_ingest_schema(conn)
+    if _world_cursor_get(conn, "career_epistemic_relabel_v1"):
+        return 0
+    now = _wm_now()
+    rows = conn.execute("SELECT * FROM world_belief WHERE entity_type = ? AND predicate IN ('status', 'role',"
+                        " 'company') AND epistemic_state = 'OBSERVED'", (CC_ENTITY,)).fetchall()
+    for r in rows:
+        conf, tier, basis = _world_confidence("INFERRED", 0, r["lifecycle_state"])
+        conn.execute("UPDATE world_belief SET epistemic_state = 'INFERRED', confidence = ?, confidence_tier = ?,"
+                     " confidence_basis = ?, updated_at = ? WHERE key = ?", (conf, tier, basis, now, r["key"]))
+        conn.execute("UPDATE world_belief_evidence SET epistemic_state = 'INFERRED' WHERE belief_key = ? AND"
+                     " epistemic_state = 'OBSERVED' AND source_class IN ('LIVE_CONNECTOR', ?)",
+                     (r["key"], CC_CLASSIFIER_SOURCE))
+        _world_trace(conn, "relabel_" + now, r["key"], now, r["lifecycle_state"], r["lifecycle_state"], "OBSERVED",
+                     "INFERRED", conf, basis, "SYSTEM", "relabel_model_classification")
+    _world_cursor_set(conn, "career_epistemic_relabel_v1", 1)
+    conn.commit()
+    return len(rows)
+
+# ============================================================================
+# END CAREER CORRECTIONS
 # ============================================================================
