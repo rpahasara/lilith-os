@@ -155,6 +155,8 @@ export interface Belief {
   /** keys this belief superseded, and keys/ids it currently conflicts with. */
   supersedes?: string[];
   contradictedBy?: string[];
+  /** The owner's correction governing this belief (ADR-0017), if any. */
+  ownerCorrection?: { state: "CONFIRMED" | "DISPUTED" | "RETRACTED" | "QUARANTINED"; scope: "application" | "field" } | null;
 }
 
 /* ------------------------------------------------ meta-cognition trace (read) */

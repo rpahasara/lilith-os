@@ -54,6 +54,7 @@ interface WireBelief {
   revision: number;
   supersedes?: string[];
   contradicted_by?: string[];
+  owner_correction?: { state: string; scope: string } | null;
 }
 
 interface WireWorldResponse {
@@ -97,6 +98,9 @@ function normBelief(w: WireBelief): Belief {
     revision: w.revision,
     supersedes: w.supersedes,
     contradictedBy: w.contradicted_by,
+    ownerCorrection: w.owner_correction && /^(CONFIRMED|DISPUTED|RETRACTED|QUARANTINED)$/.test(w.owner_correction.state)
+      && (w.owner_correction.scope === "application" || w.owner_correction.scope === "field")
+      ? (w.owner_correction as NonNullable<Belief["ownerCorrection"]>) : null,
   };
 }
 

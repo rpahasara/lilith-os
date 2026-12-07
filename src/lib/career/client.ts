@@ -79,6 +79,23 @@ function normalizeApplication(r: any): Application {
         }
       : undefined,
     followUp: Boolean(r.follow_up ?? r.needs_follow_up),
+    knowledge: normalizeKnowledge(r.correction),
+  };
+}
+
+const KNOWLEDGE_LABELS = new Set(["interpreted", "you_confirmed", "disputed", "retracted"]);
+
+/** The backend's `correction` block (ADR-0017), type-checked; anything else is dropped. */
+function normalizeKnowledge(raw: any): Application["knowledge"] {
+  if (!raw || typeof raw !== "object" || !raw.labels || typeof raw.labels !== "object") return undefined;
+  const labels: NonNullable<Application["knowledge"]>["labels"] = {};
+  for (const f of ["stage", "role", "company"] as const) {
+    if (KNOWLEDGE_LABELS.has(raw.labels[f])) labels[f] = raw.labels[f];
+  }
+  return {
+    labels,
+    state: typeof raw.state === "string" ? raw.state : null,
+    hiddenMessages: num(raw.hidden_messages, 0),
   };
 }
 
@@ -124,6 +141,8 @@ function normalizeActivity(rows: any): ActivityEvent[] {
     text: String(r.text ?? r.message ?? r.summary ?? ""),
     company: r.company ? String(r.company) : undefined,
     kind: (r.kind ?? r.type ?? "system") as ActivityEvent["kind"],
+    applicationId: r.application_id != null ? String(r.application_id) : undefined,
+    correctable: Boolean(r.knowledge && /^[1-9][0-9]*$/.test(String(r.id ?? ""))),
   }));
 }
 
