@@ -750,6 +750,12 @@ def run(tree: Path, sha: str, out: Path, keep: bool):
         check("M01", "database and ledger moved to their identities, verified, originals preserved root 0400",
               all(Path(v["preserved"]).stat().st_mode & 0o777 == 0o400 for v in m.values()),
               {k: v["counts"] for k, v in m.items()})
+        fork = as_user("lilith", "import sqlite3, sys\n"
+                       "try:\n    sqlite3.connect(sys.argv[1] if len(sys.argv) > 1 else %r).execute('CREATE TABLE f (x)')\n"
+                       "    print('FORKED')\nexcept Exception as e:\n    print('REFUSED', type(e).__name__)\n"
+                       % str(OLD_DATA / "lilith.db"))
+        check("M02", "a missed writer at the old path fails loudly instead of creating an empty store",
+              fork.stdout.startswith("REFUSED") and (OLD_DATA / "lilith.db").is_dir(), fork.stdout.strip()[:80])
         api_pid = checks_core(creds, since)
         checks_auth(creds, since)
         checks_enforce(creds)

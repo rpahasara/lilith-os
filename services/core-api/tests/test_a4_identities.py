@@ -83,7 +83,9 @@ class DbMove(Tmp):
         with mock.patch.object(self.m.os, "geteuid", return_value=0, create=True), \
                 mock.patch.object(self.m, "_chown"), mock.patch.object(self.m.os, "chown", create=True):
             out = self.m.move(src, dst, "lilith-core", "T1")
-            self.assertFalse(src.exists())
+            self.assertTrue(src.is_dir())       # placeholder: a missed writer fails instead of forking the data
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(src).execute("CREATE TABLE fork (x)")
             self.assertTrue(Path(out["preserved"]).is_file())
             self.assertEqual(self.m.fingerprint(dst)["dump_sha256"], before["dump_sha256"])
             self.assertFalse((self.dir / "new" / "lilith.db.a4tmp").exists())
@@ -94,6 +96,20 @@ class DbMove(Tmp):
             self.assertEqual(back["dump_sha256"], before["dump_sha256"])
             self.assertFalse(dst.exists())
             self.assertTrue(Path(back["set_aside"]).is_file())
+
+    def test_rollback_refuses_anything_but_the_empty_placeholder(self):
+        src, dst = self.dir / "lilith.db", self.dir / "core.db"
+        make_db(src)
+        with mock.patch.object(self.m.os, "geteuid", return_value=0, create=True), \
+                mock.patch.object(self.m, "_chown"), mock.patch.object(self.m.os, "chown", create=True):
+            self.m.move(src, dst, "lilith-core", "T1")
+            os.chmod(src, 0o700)
+            (src / "planted").write_text("x")
+            os.chmod(src, 0)
+            with self.assertRaises(self.m.MoveError):
+                self.m.rollback(src, dst, "T1", "lilith")
+            self.assertTrue(dst.is_file())
+            os.chmod(src, 0o700)
 
     def test_move_refuses_a_locked_store(self):
         src = self.dir / "busy.db"

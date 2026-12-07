@@ -13,7 +13,9 @@ move:
   2. runs `PRAGMA integrity_check` on the copy and compares per-table row counts and a logical-dump SHA-256 with the
      source; any difference stops the move and removes only the temporary copy;
   3. fsyncs, renames the copy to dst, owner:owner 0600;
-  4. preserves the original in place: renamed src + ".pre-a4-<TS>", root:root 0400. Nothing is deleted.
+  4. preserves the original in place: renamed src + ".pre-a4-<TS>", root:root 0400. Nothing is deleted;
+  5. occupies src with a root-owned mode-0 directory, so a writer that was missed fails loudly instead of creating a
+     new, empty store at the old path (a silent fork of the data).
 rollback puts the preserved original back under its own name (owner restore-owner, 0600) and moves dst aside as
 dst + ".rolled-back-<TS>" (kept, root 0400). Writes made after the move must be exported first (writers are frozen,
 so that window is minutes).
@@ -126,8 +128,30 @@ def move(src: Path, dst: Path, owner: str, stamp: str) -> dict:
     os.replace(src, preserved)
     os.chown(preserved, 0, 0)
     os.chmod(preserved, 0o400)
-    return {"moved": str(dst), "owner": owner, "preserved": str(preserved), "counts": before["counts"],
-            "dump_sha256": before["dump_sha256"], "journal_mode": before["journal_mode"]}
+    _occupy(src)
+    return {"moved": str(dst), "owner": owner, "preserved": str(preserved), "placeholder": str(src),
+            "counts": before["counts"], "dump_sha256": before["dump_sha256"], "journal_mode": before["journal_mode"]}
+
+
+def _occupy(src: Path) -> None:
+    """Keep the old path taken: a root-owned, mode-0 directory. A writer nobody knew about then fails loudly
+    ("unable to open database file") instead of sqlite3.connect() silently creating an empty store there."""
+    src.mkdir(mode=0)
+    os.chown(src, 0, 0)
+    os.chmod(src, 0)
+
+
+def _vacate(src: Path) -> None:
+    """Remove the placeholder before a rollback; anything else at the old path is refused."""
+    if src.is_symlink() or not src.is_dir():
+        return
+    if src.lstat().st_uid not in (0, os.getuid()):  # run as root, only a root-owned placeholder is accepted
+        raise MoveError(f"source path is occupied by something other than the move placeholder: {src}")
+    os.chmod(src, 0o700)
+    if any(src.iterdir()):
+        os.chmod(src, 0)
+        raise MoveError(f"source path is occupied by something other than the move placeholder: {src}")
+    src.rmdir()
 
 
 def rollback(src: Path, dst: Path, stamp: str, restore_owner: str) -> dict:
@@ -136,6 +160,7 @@ def rollback(src: Path, dst: Path, stamp: str, restore_owner: str) -> dict:
     preserved = Path(f"{src}.pre-a4-{stamp}")
     if not preserved.is_file():
         raise MoveError(f"no preserved original: {preserved}")
+    _vacate(src)
     if src.exists():
         raise MoveError(f"source path is occupied: {src}")
     aside = None
