@@ -41,13 +41,21 @@ def handler_post(url, body, headers, fail=None):
         return exc.status_code, {"detail": exc.detail}
 
 
-def message(mid, account="primary", subject="TEST_ONLY interview invitation", sender="Synthetic Recruiter <hr@a.example.test>"):
+RECEIVED = int(datetime(2026, 12, 6, 11, 59, tzinfo=timezone.utc).timestamp())  # one minute before Ingestion.NOW
+RECEIVED_KEY = "_test_gmail_received_epoch"
+
+
+def message(mid, account="primary", subject="TEST_ONLY interview invitation", sender="Synthetic Recruiter <hr@a.example.test>",
+            received=RECEIVED):
+    # RECEIVED_KEY is the fake Gmail's own receipt time (internalDate); it is not part of the extractor's message.
     return {"account": account, "message_id": mid, "thread_id": f"t-{mid}", "sender": sender,
-            "recipient": "owner@example.test", "subject": subject, "snippet": f"TEST_ONLY snippet {mid}", "date": ""}
+            "recipient": "owner@example.test", "subject": subject, "snippet": f"TEST_ONLY snippet {mid}", "date": "",
+            RECEIVED_KEY: received}
 
 
 def fake_extractor(mail, classify=None):
-    """The extractor's fetch/classify/counterparty/cursor surface, synthetic."""
+    """The extractor's fetch/classify/counterparty/cursor surface, synthetic. fetch_account serves what Gmail's
+    `after:<since>` query serves: only messages received after `since`."""
     ext = types.SimpleNamespace(LOOKBACK_DAYS=60, INGEST_OVERLAP_SECONDS=600, PRIMARY_TOKEN="p", SECONDARY_TOKEN="s")
     ext.state = {"accounts": {}}
     ext.saved = []
@@ -56,7 +64,7 @@ def fake_extractor(mail, classify=None):
 
     def fetch_account(_token, account, since):
         ext.windows[account] = since
-        return [m for m in mail if m["account"] == account]
+        return [m for m in mail if m["account"] == account and m[RECEIVED_KEY] > since]
 
     def default_classify(m):
         ext.classified.append(m["message_id"])
@@ -158,41 +166,52 @@ class Ingestion(Base):
         ext.classify = classify
         return ext
 
-    def test_a_failed_classification_is_not_an_ignore_and_holds_the_cursor_at_it(self):
-        sent = "Sun, 06 Dec 2026 09:00:00 +0000"
-        mail = [message("m1"), dict(message("m2"), date=sent), message("m3", account="secondary")]
+    def test_a_failed_classification_is_retrieved_by_a_later_run_and_recorded_once(self):
+        now, h = int(self.NOW.timestamp()), 3600
+        previous = now - h                                       # the cursor the last successful run left
+        mail = [message("m1", received=previous + 600), message("m2", received=previous + 1200),
+                message("m3", account="secondary", received=previous + 300)]
         ext = self.failing_extractor(mail, {"m2"})
+        ext.state = {"accounts": {"primary": {"last_scan_epoch": previous},
+                                  "secondary": {"last_scan_epoch": previous}}}
         result = career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+        self.assertEqual(ext.windows, {"primary": previous - 600, "secondary": previous - 600})
         self.assertEqual((result["counts"]["career"], result["counts"]["ignored"],
                           result["counts"]["classifier_failed"]), (2, 0, 1))
-        held = int(datetime(2026, 12, 6, 9, 0, tzinfo=timezone.utc).timestamp()) - 3600
-        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], held)
-        self.assertEqual(ext.state["accounts"]["secondary"]["last_scan_epoch"], int(self.NOW.timestamp()))
         self.assertTrue(self.lines[-1].endswith("classifier_failed=1"))
+        self.assertEqual(sorted(a["source_message_id"] for a in dump(self.db)["career_activities"]), ["m1", "m3"])
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], previous)   # held: m2 still to read
+        self.assertEqual(ext.state["accounts"]["secondary"]["last_scan_epoch"], now)      # nothing failed there
+        # Control: had the cursor advanced to now, the next run's window would no longer contain m2.
+        self.assertLessEqual(mail[1][RECEIVED_KEY], now - 600)
 
-        # the provider recovers: the next run reads m2 again, records it once, and m1 is not duplicated
-        later = datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc)
-        ext.classified.clear()
+        # One hour later the provider answers again, and one new message has arrived.
+        later = now + h
+        mail.append(message("m4", received=now + 1800))
         ext2 = fake_extractor(mail)
         ext2.state = ext.state
-        result = career_ingest_api.run(ext2, self.client(), now=later, out=self.lines.append)
-        self.assertEqual(ext2.windows["primary"], held - 600)
-        self.assertEqual(ext2.classified, ["m2"])
-        self.assertEqual((result["counts"]["career"], result["counts"]["duplicates"]), (1, 2))
-        self.assertEqual(sorted(a["source_message_id"] for a in dump(self.db)["career_activities"]),
-                         ["m1", "m2", "m3"])
-        self.assertEqual(ext2.state["accounts"]["primary"]["last_scan_epoch"], int(later.timestamp()))
+        result = career_ingest_api.run(ext2, self.client(), now=datetime.fromtimestamp(later, timezone.utc),
+                                       out=self.lines.append)
+        self.assertEqual(ext2.windows, {"primary": previous - 600, "secondary": now - 600})
+        self.assertEqual(ext2.classified, ["m2", "m4"])          # m1 recorded: skipped before any model call
+        self.assertEqual((result["counts"]["career"], result["counts"]["duplicates"]), (2, 1))
+        activities = [a["source_message_id"] for a in dump(self.db)["career_activities"]]
+        self.assertEqual(sorted(activities), ["m1", "m2", "m3", "m4"])                    # each exactly once
+        self.assertEqual(ext2.state["accounts"]["primary"]["last_scan_epoch"], later)
 
-    def test_the_cursor_never_moves_back_and_an_unreadable_date_keeps_it(self):
-        ext = self.failing_extractor([dict(message("m1"), date="not a date")], {"m1"})
-        ext.state = {"accounts": {"primary": {"last_scan_epoch": 1_700_000_000}}}
+    def test_a_failure_keeps_the_previous_cursor_whatever_the_date_header_says(self):
+        previous = int(self.NOW.timestamp()) - 3600
+        for date in ("not a date", "Mon, 01 Jan 2018 00:00:00 +0000", "Fri, 01 Jan 2100 00:00:00 +0000", ""):
+            with self.subTest(date=date):
+                ext = self.failing_extractor([dict(message("m1"), date=date)], {"m1"})
+                ext.state = {"accounts": {"primary": {"last_scan_epoch": previous}}}
+                career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+                self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], previous)
+
+    def test_a_failure_on_the_first_run_keeps_the_lookback_window(self):
+        ext = self.failing_extractor([message("m1")], {"m1"})
         career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
-        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], 1_700_000_000)
-        old = dict(message("m2"), date="Mon, 01 Jan 2018 00:00:00 +0000")    # dated before the previous cursor
-        ext = self.failing_extractor([old], {"m2"})
-        ext.state = {"accounts": {"primary": {"last_scan_epoch": 1_700_000_000}}}
-        career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
-        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], 1_700_000_000)
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], ext.windows["primary"])
 
     def test_a_model_ignore_decision_still_advances_the_cursor(self):
         ext = self.failing_extractor([message("m1", subject="TEST_ONLY newsletter")], set())

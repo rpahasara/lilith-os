@@ -6,9 +6,10 @@ career_extractor_v2.py). Only the storage step is different:
   1. fetch both accounts from the stored cursor (minus the overlap), as before;
   2. ask the API which message ids are already recorded and skip them before any model call, as before;
   3. classify the rest, as before. A classification whose model call FAILED (the isolated classifier did not
-     answer: provider refusal, rate limit, timeout, invalid reply) is not a decision: the message is counted as
-     classifier_failed, not ignored, and its account's cursor is held at that message so the next run reads it
-     again (re-reads are free of duplicates: recorded messages are skipped in step 2);
+     answer: provider refusal, rate limit, timeout, or a reply that is not a valid IGNORE or classification) is not
+     a decision: the message is counted as classifier_failed, not ignored, and its account keeps its previous
+     cursor, so the next run reads that window again (re-reads are free of duplicates: recorded messages are
+     skipped in step 2);
   4. submit the classified messages to POST /career/intake (one transaction per batch, idempotent on message id);
   5. advance the cursor only after every batch was accepted. If anything fails, the cursor stays put and the
      next run re-reads the same window; the API records each message at most once.
@@ -23,7 +24,6 @@ import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,23 +39,9 @@ def load_extractor():
     return importlib.import_module("career_extractor_v2")
 
 
-# The Date header can be ahead of Gmail's own receipt time (the sender's clock); hold the cursor this much earlier.
-RETRY_CLOCK_MARGIN_SECONDS = 3600
-
-
 def _classifier_failures(ext) -> int:
     """Failed model runs so far (isolated_classifier's stand-in); 0 when the extractor has no such counter."""
     return int(getattr(getattr(ext, "subprocess", None), "failures", 0) or 0)
-
-
-def _retry_hold(message, floor: int, now_epoch: int) -> int:
-    """The cursor that makes the next run read this message again: its date minus a margin, never before the
-    account's previous cursor (the floor) and never after now. An unreadable date keeps the previous cursor."""
-    try:
-        sent = int(parsedate_to_datetime(message.get("date") or "").timestamp())
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return floor
-    return max(floor, min(now_epoch, sent - RETRY_CLOCK_MARGIN_SECONDS))
 
 
 def run(ext, client, now=None, out=print) -> dict:
@@ -90,9 +76,9 @@ def run(ext, client, now=None, out=print) -> dict:
         counts["model_calls"] += result.get("model_calls", 0)
         if _classifier_failures(ext) > failed_before:   # no answer is not a decision: read it again next run
             counts["classifier_failed"] += 1
-            account = message["account"]
-            at = _retry_hold(message, floor[account], now_epoch)
-            hold[account] = min(hold.get(account, at), at)
+            # The account keeps its previous cursor, a position Gmail itself served (`after:` filters on its own
+            # receipt time). The Date header is the sender's clock and is not used for positioning.
+            hold[message["account"]] = floor[message["account"]]
             continue
         if result["decision"] == "ignore":
             counts["ignored"] += 1
