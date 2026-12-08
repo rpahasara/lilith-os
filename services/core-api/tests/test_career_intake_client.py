@@ -143,6 +143,63 @@ class Ingestion(Base):
             career_ingest_api.run(ext, self.client(token="wrong-" + "x" * 40), now=self.NOW, out=self.lines.append)
         self.assertEqual((ext.classified, ext.saved), ([], []))
 
+    def failing_extractor(self, mail, failing):
+        """The isolated classifier's failure counter (ext.subprocess.failures), failing for the named ids."""
+        ext = fake_extractor(mail)
+        ext.subprocess = types.SimpleNamespace(failures=0)
+        base = ext.classify
+
+        def classify(m):
+            if m["message_id"] in failing:               # what the extractor returns when the model call fails
+                ext.classified.append(m["message_id"])
+                ext.subprocess.failures += 1
+                return {"decision": "ignore", "source": "lilith_ignore", "model_calls": 1}
+            return base(m)
+        ext.classify = classify
+        return ext
+
+    def test_a_failed_classification_is_not_an_ignore_and_holds_the_cursor_at_it(self):
+        sent = "Sun, 06 Dec 2026 09:00:00 +0000"
+        mail = [message("m1"), dict(message("m2"), date=sent), message("m3", account="secondary")]
+        ext = self.failing_extractor(mail, {"m2"})
+        result = career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+        self.assertEqual((result["counts"]["career"], result["counts"]["ignored"],
+                          result["counts"]["classifier_failed"]), (2, 0, 1))
+        held = int(datetime(2026, 12, 6, 9, 0, tzinfo=timezone.utc).timestamp()) - 3600
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], held)
+        self.assertEqual(ext.state["accounts"]["secondary"]["last_scan_epoch"], int(self.NOW.timestamp()))
+        self.assertTrue(self.lines[-1].endswith("classifier_failed=1"))
+
+        # the provider recovers: the next run reads m2 again, records it once, and m1 is not duplicated
+        later = datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc)
+        ext.classified.clear()
+        ext2 = fake_extractor(mail)
+        ext2.state = ext.state
+        result = career_ingest_api.run(ext2, self.client(), now=later, out=self.lines.append)
+        self.assertEqual(ext2.windows["primary"], held - 600)
+        self.assertEqual(ext2.classified, ["m2"])
+        self.assertEqual((result["counts"]["career"], result["counts"]["duplicates"]), (1, 2))
+        self.assertEqual(sorted(a["source_message_id"] for a in dump(self.db)["career_activities"]),
+                         ["m1", "m2", "m3"])
+        self.assertEqual(ext2.state["accounts"]["primary"]["last_scan_epoch"], int(later.timestamp()))
+
+    def test_the_cursor_never_moves_back_and_an_unreadable_date_keeps_it(self):
+        ext = self.failing_extractor([dict(message("m1"), date="not a date")], {"m1"})
+        ext.state = {"accounts": {"primary": {"last_scan_epoch": 1_700_000_000}}}
+        career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], 1_700_000_000)
+        old = dict(message("m2"), date="Mon, 01 Jan 2018 00:00:00 +0000")    # dated before the previous cursor
+        ext = self.failing_extractor([old], {"m2"})
+        ext.state = {"accounts": {"primary": {"last_scan_epoch": 1_700_000_000}}}
+        career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], 1_700_000_000)
+
+    def test_a_model_ignore_decision_still_advances_the_cursor(self):
+        ext = self.failing_extractor([message("m1", subject="TEST_ONLY newsletter")], set())
+        result = career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+        self.assertEqual((result["counts"]["ignored"], result["counts"]["classifier_failed"]), (1, 0))
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], int(self.NOW.timestamp()))
+
     def test_messages_recorded_by_a_concurrent_run_are_counted_as_duplicates(self):
         ext = fake_extractor([message("m1")])
         racing = self.client()

@@ -47,6 +47,10 @@ class IsolatedSubprocess:
         self._argv = [str(python), *FLAGS, str(classifier)]
         self._runner = runner
         self.calls = 0
+        # Classifier runs that did not answer (exit != 0: provider refusal, rate limit, invalid reply; or a timeout).
+        # The extractor reads such a run as "no career event"; career_ingest_api reads this count so that a failed
+        # classification is retried by a later run instead of being taken as an ignore decision.
+        self.failures = 0
 
     def run(self, args, **kwargs):
         if not (isinstance(args, list) and len(args) == 5 and args[:4] == [self._hermes, "--reasoning", "minimal", "-z"]
@@ -55,8 +59,14 @@ class IsolatedSubprocess:
         if kwargs != {"capture_output": True, "text": True, "timeout": TIMEOUT}:
             raise IsolationError("unexpected subprocess options")
         self.calls += 1
-        proc = self._runner(self._argv, input=args[4].encode("utf-8"), capture_output=True, timeout=TIMEOUT,
-                            env=dict(self._env), cwd="/", check=False)
+        try:
+            proc = self._runner(self._argv, input=args[4].encode("utf-8"), capture_output=True, timeout=TIMEOUT,
+                                env=dict(self._env), cwd="/", check=False)
+        except _subprocess.TimeoutExpired:      # a failed run like any other: no answer, retried later
+            self.failures += 1
+            return _subprocess.CompletedProcess(args, 124, "", "career classifier timed out")
+        if proc.returncode != 0:
+            self.failures += 1
         return _subprocess.CompletedProcess(args, proc.returncode, proc.stdout.decode("utf-8", "replace"),
                                             proc.stderr.decode("utf-8", "replace")[:500])
 

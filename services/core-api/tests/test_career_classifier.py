@@ -343,6 +343,26 @@ class Parity(Base):
         ns = self.extractor_namespace()
         iso.install(ns, env={}, runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 3, b"", b"REFUSED x"))
         self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual(ns.subprocess.failures, 1)    # counted, so ingestion retries it instead of ignoring it
+
+    def test_failures_are_counted_and_an_answer_is_not(self):
+        ns = self.extractor_namespace()
+        replies = iter([subprocess.CompletedProcess([], 0, b"IGNORE", b""),       # a decision: not a failure
+                        subprocess.CompletedProcess([], 3, b"", b"REFUSED provider_status_429")])
+        iso.install(ns, env={}, runner=lambda argv, **kw: next(replies))
+        self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual((ns.subprocess.calls, ns.subprocess.failures), (1, 0))
+        self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual((ns.subprocess.calls, ns.subprocess.failures), (2, 1))
+
+    def test_a_timeout_is_a_counted_failure_not_a_crash(self):
+        ns = self.extractor_namespace()
+
+        def runner(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        iso.install(ns, env={}, runner=runner)
+        self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual(ns.subprocess.failures, 1)
 
     def test_end_to_end_through_the_real_runtime(self):
         p = self.provider()
