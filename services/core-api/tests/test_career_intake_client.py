@@ -41,13 +41,13 @@ def handler_post(url, body, headers, fail=None):
         return exc.status_code, {"detail": exc.detail}
 
 
-RECEIVED = int(datetime(2026, 12, 6, 11, 59, tzinfo=timezone.utc).timestamp())  # one minute before Ingestion.NOW
 RECEIVED_KEY = "_test_gmail_received_epoch"
 
 
 def message(mid, account="primary", subject="TEST_ONLY interview invitation", sender="Synthetic Recruiter <hr@a.example.test>",
-            received=RECEIVED):
+            received=None):
     # RECEIVED_KEY is the fake Gmail's own receipt time (internalDate); it is not part of the extractor's message.
+    # None: no receipt time, served by every fetch (tests that do not exercise the window, and their importers).
     return {"account": account, "message_id": mid, "thread_id": f"t-{mid}", "sender": sender,
             "recipient": "owner@example.test", "subject": subject, "snippet": f"TEST_ONLY snippet {mid}", "date": "",
             RECEIVED_KEY: received}
@@ -55,7 +55,8 @@ def message(mid, account="primary", subject="TEST_ONLY interview invitation", se
 
 def fake_extractor(mail, classify=None):
     """The extractor's fetch/classify/counterparty/cursor surface, synthetic. fetch_account serves what Gmail's
-    `after:<since>` query serves: only messages received after `since`."""
+    `after:<since>` query serves: only messages received after `since` (a message with no receipt time is always
+    served)."""
     ext = types.SimpleNamespace(LOOKBACK_DAYS=60, INGEST_OVERLAP_SECONDS=600, PRIMARY_TOKEN="p", SECONDARY_TOKEN="s")
     ext.state = {"accounts": {}}
     ext.saved = []
@@ -64,7 +65,7 @@ def fake_extractor(mail, classify=None):
 
     def fetch_account(_token, account, since):
         ext.windows[account] = since
-        return [m for m in mail if m["account"] == account and m[RECEIVED_KEY] > since]
+        return [m for m in mail if m["account"] == account and (m[RECEIVED_KEY] is None or m[RECEIVED_KEY] > since)]
 
     def default_classify(m):
         ext.classified.append(m["message_id"])
