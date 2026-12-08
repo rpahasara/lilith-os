@@ -5,7 +5,11 @@ It reuses the extractor's Gmail fetch, counterparty and classification code unch
 career_extractor_v2.py). Only the storage step is different:
   1. fetch both accounts from the stored cursor (minus the overlap), as before;
   2. ask the API which message ids are already recorded and skip them before any model call, as before;
-  3. classify the rest, as before;
+  3. classify the rest, as before. A classification whose model call FAILED (the isolated classifier did not
+     answer: provider refusal, rate limit, timeout, or a reply that is not a valid IGNORE or classification) is not
+     a decision: the message is counted as classifier_failed, not ignored, and its account keeps its previous
+     cursor, so the next run reads that window again (re-reads are free of duplicates: recorded messages are
+     skipped in step 2);
   4. submit the classified messages to POST /career/intake (one transaction per batch, idempotent on message id);
   5. advance the cursor only after every batch was accepted. If anything fails, the cursor stays put and the
      next run re-reads the same window; the API records each message at most once.
@@ -35,6 +39,11 @@ def load_extractor():
     return importlib.import_module("career_extractor_v2")
 
 
+def _classifier_failures(ext) -> int:
+    """Failed model runs so far (isolated_classifier's stand-in); 0 when the extractor has no such counter."""
+    return int(getattr(getattr(ext, "subprocess", None), "failures", 0) or 0)
+
+
 def run(ext, client, now=None, out=print) -> dict:
     now = now or datetime.now(timezone.utc)
     state = ext.load_ingest_state()
@@ -42,18 +51,19 @@ def run(ext, client, now=None, out=print) -> dict:
     default_since = int((now - timedelta(days=ext.LOOKBACK_DAYS)).timestamp())
     accounts = [("primary", ext.PRIMARY_TOKEN), ("secondary", ext.SECONDARY_TOKEN)]
 
-    messages = []
+    messages, floor = [], {}
     for account, token in accounts:
         previous = state.get("accounts", {}).get(account, {}).get("last_scan_epoch")
         since = default_since if previous is None else max(0, int(previous) - ext.INGEST_OVERLAP_SECONDS)
+        floor[account] = default_since if previous is None else int(previous)
         messages.extend(ext.fetch_account(token, account, since))
     messages = list({(m["account"], m["message_id"]): m for m in messages}.values())
 
     seen = client.seen([m["message_id"] for m in messages])
     counts = {"career": 0, "ignored": 0, "duplicates": 0, "python": 0, "lilith": 0, "model_calls": 0,
-              "intake_quarantine": 0}
+              "intake_quarantine": 0, "classifier_failed": 0}
     quarantined = getattr(client, "quarantined", set())
-    items = []
+    items, hold = [], {}
     for message in messages:
         if message["message_id"] in quarantined:   # the owner marked it a test email: never classified
             counts["intake_quarantine"] += 1
@@ -61,8 +71,15 @@ def run(ext, client, now=None, out=print) -> dict:
         if message["message_id"] in seen:
             counts["duplicates"] += 1
             continue
+        failed_before = _classifier_failures(ext)
         result = ext.classify(message)
         counts["model_calls"] += result.get("model_calls", 0)
+        if _classifier_failures(ext) > failed_before:   # no answer is not a decision: read it again next run
+            counts["classifier_failed"] += 1
+            # The account keeps its previous cursor, a position Gmail itself served (`after:` filters on its own
+            # receipt time). The Date header is the sender's clock and is not used for positioning.
+            hold[message["account"]] = floor[message["account"]]
+            continue
         if result["decision"] == "ignore":
             counts["ignored"] += 1
             continue
@@ -76,8 +93,8 @@ def run(ext, client, now=None, out=print) -> dict:
     counts["duplicates"] += response["duplicates"]
     counts["intake_quarantine"] += response.get("quarantined", 0)
 
-    for account, _ in accounts:  # only now: every batch has been accepted
-        state.setdefault("accounts", {}).setdefault(account, {})["last_scan_epoch"] = now_epoch
+    for account, _ in accounts:  # only now: every batch has been accepted; held where a classification failed
+        state.setdefault("accounts", {}).setdefault(account, {})["last_scan_epoch"] = hold.get(account, now_epoch)
     ext.save_ingest_state(state)
 
     for change in response["stage_changes"]:
@@ -91,7 +108,8 @@ def run(ext, client, now=None, out=print) -> dict:
     out("CAREER INTELLIGENCE V2 OK "
         f"scanned={len(messages)} career={counts['career']} ignored={counts['ignored']} "
         f"duplicates={counts['duplicates']} python={counts['python']} lilith={counts['lilith']} "
-        f"model_calls={counts['model_calls']} intake_quarantine={counts['intake_quarantine']}")
+        f"model_calls={counts['model_calls']} intake_quarantine={counts['intake_quarantine']} "
+        f"classifier_failed={counts['classifier_failed']}")
     return {"counts": counts, "stage_changes": response["stage_changes"]}
 
 

@@ -67,6 +67,11 @@ every table.
   record each message once.
 - **Cursor after acceptance.** The ingest cursor (`career_ingest_state.json`) advances only after every batch was
   accepted. After a failure the next run re-reads the same window, and the API ignores what it already has.
+- **Classifier failures.** A message whose model call gave no answer (refusal, rate limit, timeout, unusable reply) is
+  counted as `classifier_failed`, never as ignored, and its account keeps its previous cursor, so the next run reads
+  it again. The Date header (the sender's clock) is never used for positioning. Recorded messages are skipped before
+  any model call, so the re-read records nothing twice. Model-ignored messages in a held window are classified again.
+  The retry holds while the window fits the extractor's per-run fetch limit (`MAX_MESSAGES_PER_ACCOUNT`).
 - **Notified by audit id.** Notifications are marked by audit id, not by "the latest row for this application".
 
 ## Entity resolver (A2b)

@@ -343,6 +343,50 @@ class Parity(Base):
         ns = self.extractor_namespace()
         iso.install(ns, env={}, runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 3, b"", b"REFUSED x"))
         self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual(ns.subprocess.failures, 1)    # counted, so ingestion retries it instead of ignoring it
+
+    def test_failures_are_counted_and_an_answer_is_not(self):
+        ns = self.extractor_namespace()
+        replies = iter([subprocess.CompletedProcess([], 0, b"IGNORE", b""),       # a decision: not a failure
+                        subprocess.CompletedProcess([], 3, b"", b"REFUSED provider_status_429")])
+        iso.install(ns, env={}, runner=lambda argv, **kw: next(replies))
+        self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual((ns.subprocess.calls, ns.subprocess.failures), (1, 0))
+        self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual((ns.subprocess.calls, ns.subprocess.failures), (2, 1))
+
+    def test_a_valid_ignore_is_a_decision_and_an_unusable_reply_is_a_failure(self):
+        answers = ["IGNORE", "  IGNORE\n", REPLY, "```json\n" + REPLY + "\n```",
+                   REPLY.replace('"confidence": 0.91', '"confidence": "0.4"')]          # low confidence: a decision
+        unusable = ["Sure! IGNORE.", "ignore", "", "not json", '{"stage": "hacked", "confidence": 0.9}',
+                    REPLY.replace('"stage": "interview"', '"stage": null'), REPLY[:-12],  # truncated JSON
+                    REPLY.replace(', "confidence": 0.91', ""),                          # confidence missing
+                    REPLY.replace('0.91', '"high"'), REPLY.replace('0.91', 'NaN'), "[1, 2]"]
+        for reply in answers + unusable:
+            with self.subTest(reply=reply):
+                ns = self.extractor_namespace()
+                iso.install(ns, env={}, runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0, reply.encode("utf-8"), b""))
+                result = ns.lilith_classify(MESSAGE)
+                self.assertEqual(ns.subprocess.failures, 0 if reply in answers else 1)
+                if reply in unusable:
+                    self.assertIsNone(result)      # the extractor's own result for a failed run, unchanged
+                elif reply.strip() != "IGNORE":
+                    self.assertEqual(result["stage"], "interview")
+
+    def test_the_resolver_gets_no_extractor_answer_check(self):
+        mod = self.resolver_module()
+        stand_in = iso.install(mod, env={}, runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, b"x", b""))
+        self.assertIsNone(stand_in._answer)
+
+    def test_a_timeout_is_a_counted_failure_not_a_crash(self):
+        ns = self.extractor_namespace()
+
+        def runner(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        iso.install(ns, env={}, runner=runner)
+        self.assertIsNone(ns.lilith_classify(MESSAGE))
+        self.assertEqual(ns.subprocess.failures, 1)
 
     def test_end_to_end_through_the_real_runtime(self):
         p = self.provider()

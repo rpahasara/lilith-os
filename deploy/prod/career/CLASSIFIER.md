@@ -58,7 +58,10 @@ itself.
 - **Prompts and parsing.** The extractor's and resolver's prompt text, reply parsing and decisions are the existing
   code: only the process that answers changes.
 - **Failure behaviour.** A failing runtime returns a non-zero exit, exactly as a failing `hermes -z` did, so the
-  existing code falls back the same way.
+  existing code falls back the same way. For the extractor, an exit-0 reply that is not an answer (neither exactly
+  `IGNORE` nor JSON with a valid stage and a numeric confidence, judged by the extractor's own parser) is reported
+  the same way. Each such run is counted (`failures`), and ingestion retries the message instead of reading it as an
+  ignore decision (see README, "Classifier failures").
 
 ## Open validation before activation (DEV, P-8)
 
