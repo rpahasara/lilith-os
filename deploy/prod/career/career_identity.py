@@ -81,9 +81,13 @@ def ingest(env=os.environ, http=None) -> int:
     import gmail_credentials
     from career_intake_client import CareerIntakeClient
     try:
-        career_ingest_api.run(prepare_extractor(env, http), CareerIntakeClient())
+        result = career_ingest_api.run(prepare_extractor(env, http), CareerIntakeClient())
     except gmail_credentials.GmailCredentialError as exc:
         print(gmail_credentials.degraded_line(exc))
+        return 3
+    line = career_ingest_api.degraded_line(result)
+    if line:                     # records and cursor are saved; the unit still reports that work was left
+        print(line)
         return 3
     return 0
 

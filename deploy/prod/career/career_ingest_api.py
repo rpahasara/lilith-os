@@ -10,6 +10,8 @@ career_extractor_v2.py). Only the storage step is different:
      a decision: the message is counted as classifier_failed, not ignored, and its account keeps its previous
      cursor, so the next run reads that window again (re-reads are free of duplicates: recorded messages are
      skipped in step 2);
+     A fetch that returned the extractor's per-run limit (MAX_MESSAGES_PER_ACCOUNT, newest first) may have left
+     older messages unread: that account also keeps its previous cursor, and the run says so (FETCH LIMIT REACHED);
   4. submit the classified messages to POST /career/intake (one transaction per batch, idempotent on message id);
   5. advance the cursor only after every batch was accepted. If anything fails, the cursor stays put and the
      next run re-reads the same window; the API records each message at most once.
@@ -51,12 +53,16 @@ def run(ext, client, now=None, out=print) -> dict:
     default_since = int((now - timedelta(days=ext.LOOKBACK_DAYS)).timestamp())
     accounts = [("primary", ext.PRIMARY_TOKEN), ("secondary", ext.SECONDARY_TOKEN)]
 
-    messages, floor = [], {}
+    limit = getattr(ext, "MAX_MESSAGES_PER_ACCOUNT", None)
+    messages, floor, full = [], {}, {}
     for account, token in accounts:
         previous = state.get("accounts", {}).get(account, {}).get("last_scan_epoch")
         since = default_since if previous is None else max(0, int(previous) - ext.INGEST_OVERLAP_SECONDS)
         floor[account] = default_since if previous is None else int(previous)
-        messages.extend(ext.fetch_account(token, account, since))
+        fetched = ext.fetch_account(token, account, since)
+        if limit and len(fetched) >= limit:    # the window may hold more than one fetch returns: never skip past it
+            full[account] = len(fetched)
+        messages.extend(fetched)
     messages = list({(m["account"], m["message_id"]): m for m in messages}.values())
 
     seen = client.seen([m["message_id"] for m in messages])
@@ -93,6 +99,8 @@ def run(ext, client, now=None, out=print) -> dict:
     counts["duplicates"] += response["duplicates"]
     counts["intake_quarantine"] += response.get("quarantined", 0)
 
+    for account in full:
+        hold[account] = floor[account]
     for account, _ in accounts:  # only now: every batch has been accepted; held where a classification failed
         state.setdefault("accounts", {}).setdefault(account, {})["last_scan_epoch"] = hold.get(account, now_epoch)
     ext.save_ingest_state(state)
@@ -110,7 +118,20 @@ def run(ext, client, now=None, out=print) -> dict:
         f"duplicates={counts['duplicates']} python={counts['python']} lilith={counts['lilith']} "
         f"model_calls={counts['model_calls']} intake_quarantine={counts['intake_quarantine']} "
         f"classifier_failed={counts['classifier_failed']}")
-    return {"counts": counts, "stage_changes": response["stage_changes"]}
+    for account, fetched in full.items():
+        out(f"CAREER FETCH LIMIT REACHED account={account} fetched={fetched} limit={limit} "
+            f"cursor_kept={hold[account]}")
+    return {"counts": counts, "stage_changes": response["stage_changes"], "fetch_limit_reached": sorted(full)}
+
+
+def degraded_line(result: dict) -> str | None:
+    """The run's loud line when it left work for a later run, else None. The caller prints it and exits non-zero, so
+    the unit reports a failure (as with CAREER GMAIL DEGRADED) instead of a silent success."""
+    failed, full = result["counts"].get("classifier_failed", 0), result.get("fetch_limit_reached", [])
+    if not failed and not full:
+        return None
+    return (f"CAREER INGEST DEGRADED classifier_failed={failed} fetch_limit_reached={','.join(full) or 'none'} "
+            "(cursor kept; read again next run)")
 
 
 def main():

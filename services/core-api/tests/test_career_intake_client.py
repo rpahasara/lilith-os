@@ -214,6 +214,47 @@ class Ingestion(Base):
         career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
         self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], ext.windows["primary"])
 
+    def test_a_full_fetch_keeps_the_cursor_and_is_reported(self):
+        now, previous = int(self.NOW.timestamp()), int(self.NOW.timestamp()) - 3 * 86400
+        older = message("m-old", received=previous + 60)       # unread: beyond what one fetch returns
+        newest = [message(f"m{i}", received=now - 60 * i) for i in range(1, 4)]
+        mail = [older, *newest, message("s1", account="secondary")]
+        ext = fake_extractor(mail)
+        ext.MAX_MESSAGES_PER_ACCOUNT = 3
+        base = ext.fetch_account
+
+        def fetch(token, account, since):          # Gmail: newest first, at most the limit (primary is over it)
+            got = base(token, account, since)
+            return got[-3:] if account == "primary" else got
+        ext.fetch_account = fetch
+        ext.state = {"accounts": {"primary": {"last_scan_epoch": previous}}}
+        result = career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+        self.assertEqual(result["fetch_limit_reached"], ["primary"])
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], previous)   # never past m-old
+        self.assertEqual(ext.state["accounts"]["secondary"]["last_scan_epoch"], now)
+        self.assertEqual(sorted(a["source_message_id"] for a in dump(self.db)["career_activities"]),
+                         ["m1", "m2", "m3", "s1"])               # what was read is recorded, once
+        self.assertEqual(self.lines[-1], f"CAREER FETCH LIMIT REACHED account=primary fetched=3 limit=3 "
+                                         f"cursor_kept={previous}")
+        self.assertIn("fetch_limit_reached=primary", career_ingest_api.degraded_line(result))
+
+    def test_degraded_line_only_when_work_was_left(self):
+        clean = career_ingest_api.run(fake_extractor([message("m1")]), self.client(), now=self.NOW,
+                                      out=self.lines.append)
+        self.assertIsNone(career_ingest_api.degraded_line(clean))
+        failed = career_ingest_api.run(self.failing_extractor([message("m2")], {"m2"}), self.client(), now=self.NOW,
+                                       out=self.lines.append)
+        self.assertEqual(career_ingest_api.degraded_line(failed),
+                         "CAREER INGEST DEGRADED classifier_failed=1 fetch_limit_reached=none "
+                         "(cursor kept; read again next run)")
+
+    def test_below_the_limit_the_cursor_advances(self):
+        ext = fake_extractor([message("m1"), message("m2")])
+        ext.MAX_MESSAGES_PER_ACCOUNT = 3
+        result = career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)
+        self.assertEqual(result["fetch_limit_reached"], [])
+        self.assertEqual(ext.state["accounts"]["primary"]["last_scan_epoch"], int(self.NOW.timestamp()))
+
     def test_a_model_ignore_decision_still_advances_the_cursor(self):
         ext = self.failing_extractor([message("m1", subject="TEST_ONLY newsletter")], set())
         result = career_ingest_api.run(ext, self.client(), now=self.NOW, out=self.lines.append)

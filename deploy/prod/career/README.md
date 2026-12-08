@@ -71,7 +71,24 @@ every table.
   counted as `classifier_failed`, never as ignored, and its account keeps its previous cursor, so the next run reads
   it again. The Date header (the sender's clock) is never used for positioning. Recorded messages are skipped before
   any model call, so the re-read records nothing twice. Model-ignored messages in a held window are classified again.
-  The retry holds while the window fits the extractor's per-run fetch limit (`MAX_MESSAGES_PER_ACCOUNT`).
+  The retry holds the previous cursor; see "Fetch limit" for the case where the window outgrows one fetch.
+- **Fetch limit.** The extractor fetches at most `MAX_MESSAGES_PER_ACCOUNT` messages per account per run, newest first.
+  A fetch that returns that many may have left older messages unread (for example after a long provider outage held
+  the cursor). That account then keeps its previous cursor, and the run prints `CAREER FETCH LIMIT REACHED account=…`.
+  The cursor never advances past messages the run could not read.
+- **Visible to the operator.** A run that left work, through classifier failures or a full fetch, prints
+  `CAREER INGEST DEGRADED classifier_failed=N fetch_limit_reached=…` and exits 3 (as `CAREER GMAIL DEGRADED` does).
+  Records and the cursor are saved first, so the watch unit reports a failure instead of a silent success.
+- **Recovery from a full window.** Once the provider answers again (`classifier_failed=0`), a full window does not
+  clear by itself: every run returns the same newest messages, and the older ones stay out of reach.
+  1. Stop the watch timer.
+  2. Note the kept cursor (from the `cursor_kept=` value).
+  3. With the owner's approval, either review the unread range in Gmail by hand, or accept it.
+  4. Then set `last_scan_epoch` for that account to the time of the review, in `career_ingest_state.json`, as the
+     identity user.
+  5. Start the timer.
+
+  Nothing is skipped without that deliberate step.
 - **Notified by audit id.** Notifications are marked by audit id, not by "the latest row for this application".
 
 ## Entity resolver (A2b)
