@@ -589,6 +589,91 @@ class OperatorTests(Base):
         self.assertEqual(self.dev.mutations.count(OP.WITNESS_START_COMMAND), 1)
 
 
+    # ---- recovery R1: the container restarted after the witness start (2026-12-08) ----
+
+    @staticmethod
+    def tree(directory: Path) -> dict[str, str]:
+        return {p.relative_to(directory).as_posix(): sha(p.read_bytes()) for p in directory.rglob("*") if p.is_file()}
+
+    def restart_after_the_witness_start(self) -> Path:
+        """Window A reached F5, then a host upgrade restarted the container: both units stopped and not run since the
+        boot, every foreign unit in its state with a new incarnation. Returns a new record directory (not created)."""
+        self.to("WITNESS_START")
+        self.assertEqual(self.op.verify(self.repo, self.work, "WITNESS")["result"], "CI2_WITNESS_VERIFIED")
+        self.host.stopped()
+        for i, facts in enumerate(self.host.foreign.values(), 1):
+            facts.update(InvocationID=f"{i + 9:x}" * 32, MainPID=str(9000 + i))
+        self.assertEqual(self.op.status(self.repo, self.work, "F4")["phase"], S.F4)
+        self.assertEqual(self.op.verify(self.repo, self.work, "WITNESS")["result"], "CI2_WITNESS_STOP")
+        return Path(tempfile.mkdtemp(dir=self.out)) / "r1"
+
+    def test_recovery_r1_rebaselines_once_and_finishes_in_the_new_directory(self):
+        new = self.restart_after_the_witness_start()
+        old, untouched = self.work, self.tree(self.work)
+        record = self.op.rebaseline(self.repo, self.work, new)
+        self.assertEqual(record["result"], "CI2_REBASELINE_EXACT", record["reasons"])
+        self.assertEqual(record["rebaselineOf"]["foreignUnits"], H.FOREIGN)
+        self.assertNotEqual(record["foreignUnits"], H.FOREIGN)
+        self.assertEqual(record["rebaselineOf"]["preflightSha256"], self.op._preflight(self.work)[1])
+        carried = record["rebaselineOf"]["carried"]
+        self.assertEqual(sorted(rel for rel in carried if rel.startswith("attempts/")),
+                         ["attempts/ci2-select.json", "attempts/ci2-stage.json"])
+        self.assertEqual(sorted({rel.split("/")[1] for rel in carried if rel.startswith("steps/")}),
+                         ["01-STAGE", "02-SELECT"])
+        self.assertFalse(any("WITNESS_START" in rel or rel.startswith("verify/") for rel in carried))
+        for rel, digest in carried.items():
+            self.assertEqual(sha((self.work / rel).read_bytes()), digest, rel)
+        self.assertEqual(self.op._preflight(new)[1], record["preflightSha256"])
+        self.stop("WORKDIR_NOT_EMPTY", self.op.rebaseline, self.repo, self.work, new)
+        self.work = new                                       # the transition continues in the new directory only
+        self.assertIn(record["preflightSha256"], self.op.render(self.repo, self.work, "WITNESS_START")["text"])
+        for step in OP.ORDER[2:]:
+            if step == "SIGNER_START":
+                self.accept("WITNESS")
+            if step == "RETIRE":
+                self.accept("SIGNER")
+            self.assertTrue(self.run_step(step)["result"].startswith(f"CI2_{step}_REACHED"), step)
+        self.assertEqual(self.dev.mutations, ["ci2-stage", "ci2-select", OP.WITNESS_START_COMMAND,
+                                              OP.WITNESS_START_COMMAND, OP.SIGNER_START_COMMAND, "ci2-retire-old"])
+        self.assertEqual(self.tree(old), untouched)                         # the old record directory, as it was
+
+    def test_rebaseline_refuses_outside_its_one_case(self):
+        self.to("STAGE")
+        target = Path(tempfile.mkdtemp(dir=self.out)) / "r1"
+        self.stop("WORKDIR_IS_THE_OLD_WORKDIR", self.op.rebaseline, self.repo, self.work, self.work)
+        self.stop("EARLIER_STEP_NOT_REACHED:SELECT", self.op.rebaseline, self.repo, self.work, target)
+        self.check_both()
+        self.run_step("SELECT")
+        self.run_step("WITNESS_START")
+        self.accept("WITNESS")
+        self.stop("OLD_WORKDIR_PAST_THE_WITNESS", self.op.rebaseline, self.repo, self.work, target)
+        target.mkdir()
+        (target / "x").write_bytes(b"")
+        self.stop("WORKDIR_NOT_EMPTY", self.op.rebaseline, self.repo, self.work, target)
+        self.assertEqual(self.dev.mutations, ["ci2-stage", "ci2-select", OP.WITNESS_START_COMMAND])
+
+    def rebaseline_stops(self, change, reason: str) -> None:
+        new = self.restart_after_the_witness_start()
+        change()
+        record = self.op.rebaseline(self.repo, self.work, new)
+        self.assertEqual(record["result"], "CI2_REBASELINE_STOP")
+        self.assertIn(reason, record["reasons"])
+        self.stop("LATEST_PREFLIGHT_NOT_EXACT", self.op.render, self.repo, new, "WITNESS_START")
+        self.assertEqual(self.dev.mutations, ["ci2-stage", "ci2-select", OP.WITNESS_START_COMMAND])
+
+    def test_rebaseline_stops_on_a_unit_that_ran_since_the_boot(self):
+        self.rebaseline_stops(lambda: self.host.running(NEW_WITNESS, NEW), "UNITS_RAN_SINCE_BOOT")
+
+    def test_rebaseline_stops_on_a_changed_anchor(self):
+        self.rebaseline_stops(lambda: (self.host.p(S.ANCHOR_DIR) / "chain/00000002.json").write_bytes(b"{}"),
+                              "NOT_THE_PREFLIGHT:anchor")
+
+    def test_rebaseline_stops_on_a_foreign_unit_in_another_state(self):
+        unit = sorted(self.host.foreign)[0]
+        self.rebaseline_stops(lambda: self.host.foreign[unit].update(ActiveState="inactive", SubState="dead"),
+                              "FOREIGN_UNIT_STATE_CHANGED:" + unit)
+
+
 class RouteTests(unittest.TestCase):
     """The route file and the argv: every binding checked before a launch; no infrastructure value in the repository."""
 

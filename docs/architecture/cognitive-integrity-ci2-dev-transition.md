@@ -83,7 +83,7 @@ check records. A unit that has run since the boot is `FS_ENDING_INCARNATION_CHAN
 | --- | --- |
 | `tools/ci2_signer_upgrade.py` | the contract: OLD, NEW, attestation record, the 2-member delta, `ready_to_transition()` True |
 | `tools/ci2_release_stages.py` | `ci2-status` / `ci2-stage` / `ci2-select` / `ci2-retire-old` (root in the container, BOOT-bundled) |
-| `tools/ci2_operator.py` | the owner-laptop operator: route, pins, status, preflight, checks, render, five steps, verify, accept |
+| `tools/ci2_operator.py` | the owner-laptop operator: route, pins, status, preflight, checks, render, five steps, verify, accept, and the recovery R1 `rebaseline` |
 | `tests/ci2_transform.py` | the complete difference from the P3 tools |
 
 The stage tool and the operator are the accepted P3 tools moved by `ci2_transform`; the P3 files are byte-unchanged
@@ -102,3 +102,27 @@ come between the starts, as in P3.
 - the transform proof and the pins.
 
 It also proves the delta from the Git bytes of both commits.
+
+## 6. Recovery R1 (owner decision 2026-12-08)
+
+Window A ran on 2026-12-08 and reached F5: the replacement witness was verified. About 40 minutes later the host's
+daily automatic security upgrade restarted the `lilith-dev` container, as it had on 2026-12-03. The witness stopped
+with the container's clean shutdown, and the container came back at F4: NEW selected, the signer and witness stopped and
+not run since the boot. The ledger, the owner registration, K-WIT, K-PAN, the Privacy anchor and the signer
+credentials were unchanged. Only two foreign incarnations changed: the Core API service and the broker socket.
+
+The accepted tools had no path back to F5. WITNESS_START is single-use in its record directory, and every verification
+compares the foreign units with the preflight baseline. The recovery adds one read-only operator form:
+
+- `rebaseline <repo> <old-workdir> <workdir>` needs a new, empty record directory and an old one that reached SELECT,
+  with both stopped-state checks confirmed, no witness acceptance and no signer start;
+- it carries the old directory's STAGE and SELECT records, both checks, the preflight and the observations up to the
+  SELECT post status, byte-exact, and leaves the old directory as it is;
+- it records one new baseline from a fresh F4 status. The signer and witness must be stopped and not run since the
+  boot; K-WIT, K-PAN, the anchor and the signer credentials must equal the preflight's; every foreign unit must be in
+  its preflight state. Only the foreign incarnations may differ, and the record keeps the ones they replace.
+
+The witness then starts once more under its own go, in the new directory, and every later step and verification judges
+against the new baseline. The tests cover the recovery end to end (F4 → F7 in the new directory, the old directory
+unchanged) and its stops: a unit that ran since the boot, a changed anchor, a foreign unit in another state, a
+non-empty or reused directory, and an old directory past the witness acceptance.

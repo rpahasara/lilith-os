@@ -9,6 +9,8 @@ commands and order, with the owner decisions of 2026-12-08: the transition start
 so P3's two stop steps are read-only checks; and the route is the owner's pinned SSH login to the VPS, then
 `systemd-run` into the DEV container `lilith-dev` (root there, no sudo), from a local route file named by SHA-256 in
 every go. The witness starts from NEW under its own go before the signer, as in P3. Nothing here reads or writes PROD.
+Recovery R1 (owner decision 2026-12-08): after a host security upgrade restarted the container at F4, `rebaseline`
+carries the reached records into a new record directory and records one new baseline there.
 
 | Form | Effect |
 | --- | --- |
@@ -21,6 +23,7 @@ every go. The witness starts from NEW under its own go before the signer, as in 
 | `select <repo> <workdir> <go>` | **mutation** F1 -> F4: `ci2-select` (current -> NEW), after both checks |
 | `start-witness <repo> <workdir> <go>` | **mutation** F4 -> F5: the witness start from NEW, once (one K-WIT and one K-PAN load) |
 | `verify <repo> <workdir> <WITNESS or SIGNER>` | read-only DEV, F5 / F6: the replacement against the preflight baseline |
+| `rebaseline <repo> <old-workdir> <workdir>` | read-only DEV, F4 only (recovery R1): `old`'s reached STAGE and SELECT, both checks, the preflight and their observations carried byte-exact into a new empty record directory, then one new baseline in which only the foreign unit incarnations may differ |
 | `accept-witness <repo> <workdir> <statement>` | local: the owner's verbatim witness acceptance |
 | `start-signer <repo> <workdir> <go>` | **mutation** F5 -> F6: the signer service start, once (one K-ACT load) |
 | `accept-signer <repo> <workdir> <statement>` | local: the owner's verbatim signer acceptance |
@@ -442,6 +445,73 @@ class Operator(E22OP.Operator):
         _need(record.get("result") == "CI2_PREFLIGHT_EXACT", "LATEST_PREFLIGHT_NOT_EXACT")
         return record, sha256_hex(raw)
 
+    def rebaseline(self, repo: Path, old: Path, workdir: Path) -> dict:
+        """Read-only DEV, recovery R1 (owner decision 2026-12-08): a host security upgrade restarted the lilith-dev
+        container after window A, so the replacement witness started from `old` is gone and `old`'s single-use
+        WITNESS_START is consumed. A new, empty record directory takes `old`'s reached STAGE and SELECT, both
+        stopped-state checks, the preflight and the observations up to the SELECT post status, byte-exact; then ONE new
+        baseline from a fresh F4 status: the signer and witness stopped and not run since the boot, K-WIT, K-PAN, the
+        anchor and the signer credentials exactly the preflight's, every foreign unit in its preflight state. Only the
+        foreign unit incarnations may differ; they are recorded beside the ones they replace. Later steps and
+        verifications in the new directory judge against this baseline; `old` is left as it is."""
+        self.pins(repo)
+        self._new_release()
+        old, workdir = Path(old), Path(workdir)
+        _need(old.resolve() != workdir.resolve(), "WORKDIR_IS_THE_OLD_WORKDIR")
+        _need(not workdir.exists() or not any(workdir.iterdir()), "WORKDIR_NOT_EMPTY")
+        _need(self._step_record(old, "STAGE") is not None, "EARLIER_STEP_NOT_REACHED:STAGE")
+        select = self._step_record(old, "SELECT")
+        _need(select is not None, "EARLIER_STEP_NOT_REACHED:SELECT")
+        for kind in CHECKS:
+            check = self._check(old, kind)
+            _need(check is not None and check[0].get("result") == f"CI2_{kind}_STOPPED_CONFIRMED",
+                  f"{kind}_STOPPED_CHECK_REQUIRED")
+        _need(not (old / M6.ATTEMPT_DIR / "ci2-signer-start.json").exists() and self._acceptance(old, "WITNESS") is None,
+              "OLD_WORKDIR_PAST_THE_WITNESS")
+        baseline, baseline_sha = self._preflight(old)
+        last = select.get("postRecheck") or select["post"]
+        carried = [f"{M6.ATTEMPT_DIR}/ci2-stage.json", f"{M6.ATTEMPT_DIR}/ci2-select.json"]
+        for name in (STEP_DIR, CHECK_DIR, PRE_DIR, OBS_DIR):
+            for run in sorted((old / name).iterdir()):
+                if (name == STEP_DIR and not run.name.endswith(("-STAGE", "-SELECT"))) \
+                        or (name == OBS_DIR and run.name > last):
+                    continue
+                carried += [p.relative_to(old).as_posix() for p in sorted(run.rglob("*")) if p.is_file()]
+        for rel in carried:
+            target = workdir / rel
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.write_bytes((old / rel).read_bytes())
+        status_dir, phase, report = self._status(repo, workdir, "REBASELINE")
+        report = report or {}
+        reasons = [] if phase == F4 else ["STATUS:" + phase]
+        if unit_identity(report, SIGNER_SERVICE) != S.ENDING_SIGNER_INCARNATION \
+                or unit_identity(report, WITNESS_SERVICE) != S.ENDING_WITNESS_INCARNATION:
+            reasons.append("UNITS_RAN_SINCE_BOOT")
+        if report.get("kPan") != "PRESENT_EXACT":
+            reasons.append("KPAN_CREDENTIAL_NOT_EXACT")
+        for key in ("kWitMeta", "kPanMeta", "anchor", "signerCredentials"):
+            if report.get(key) != baseline.get(key):
+                reasons.append("NOT_THE_PREFLIGHT:" + key)
+        before, now = baseline.get("foreignUnits") or {}, report.get("foreignUnits") or {}
+        if sorted(before) != sorted(now):
+            reasons.append("FOREIGN_UNITS_NOT_THE_PREFLIGHT_SET")
+        for unit in sorted(set(before) & set(now)):
+            if any(now[unit].get(key) != before[unit].get(key) for key in ("ActiveState", "SubState")):
+                reasons.append("FOREIGN_UNIT_STATE_CHANGED:" + unit)
+        out = self._new_numbered(workdir / PRE_DIR, "F4_REBASELINE")
+        record = {"status": status_dir.name, "reasons": reasons, "kWitMeta": report.get("kWitMeta"),
+                  "kPanMeta": report.get("kPanMeta"), "anchor": report.get("anchor"),
+                  "signerCredentials": report.get("signerCredentials"), "foreignUnits": now,
+                  "statusSha256": sha256_hex((status_dir / "status.out").read_bytes()),
+                  "rebaselineOf": {"workdir": old.name, "preflightSha256": baseline_sha, "foreignUnits": before,
+                                   "carried": {rel: sha256_hex((workdir / rel).read_bytes()) for rel in carried}},
+                  "result": "CI2_PREFLIGHT_" + ("EXACT" if not reasons else "STOP")}
+        data = self._record(out / PREFLIGHT_FILE, record)
+        return dict(record, preflightSha256=sha256_hex(data),
+                    result="CI2_REBASELINE_" + ("EXACT" if not reasons else "STOP"),
+                    next="nothing is authorized; the witness start needs its own CI2-GO-WITNESS-START" if not reasons
+                    else "STOP: owner adjudication; no stop, restart or repair")
+
     # ------------------------------------------------------------------ steps ---
 
     def _step_record(self, workdir: Path, step: str) -> dict | None:
@@ -639,6 +709,7 @@ def main(argv: Sequence[str], operator: Operator | None = None) -> int:
         ("render", 3): lambda a: operator.render(Path(a[0]), Path(a[1]), a[2]),
         ("verify", 3): lambda a: operator.verify(Path(a[0]), Path(a[1]), a[2]),
         ("check", 3): lambda a: operator.check(Path(a[0]), Path(a[1]), a[2]),
+        ("rebaseline", 3): lambda a: operator.rebaseline(Path(a[0]), Path(a[1]), Path(a[2])),
         ("accept-witness", 3): lambda a: operator._accept(Path(a[0]), Path(a[1]), "WITNESS", Path(a[2])),
         ("accept-signer", 3): lambda a: operator._accept(Path(a[0]), Path(a[1]), "SIGNER", Path(a[2])),
         **{(form, 3): (lambda step: lambda a: operator._step(Path(a[0]), Path(a[1]), step, Path(a[2])))(step)
