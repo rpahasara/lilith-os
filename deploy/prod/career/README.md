@@ -79,16 +79,27 @@ every table.
 - **Visible to the operator.** A run that left work, through classifier failures or a full fetch, prints
   `CAREER INGEST DEGRADED classifier_failed=N fetch_limit_reached=…` and exits 3 (as `CAREER GMAIL DEGRADED` does).
   Records and the cursor are saved first, so the watch unit reports a failure instead of a silent success.
-- **Recovery from a full window.** Once the provider answers again (`classifier_failed=0`), a full window does not
-  clear by itself: every run returns the same newest messages, and the older ones stay out of reach.
-  1. Stop the watch timer.
-  2. Note the kept cursor (from the `cursor_kept=` value).
-  3. With the owner's approval, either review the unread range in Gmail by hand, or accept it.
-  4. Then set `last_scan_epoch` for that account to the time of the review, in `career_ingest_state.json`, as the
-     identity user.
-  5. Start the timer.
+- **Recovery from a full window.** Once the provider answers again, a full window does not clear by itself: every run
+  returns the same newest messages, and the older ones stay out of reach.
+  1. **Wait for a clean run.** That is a run with `classifier_failed=0`, so the newest messages it fetched are all
+     decided.
+  2. **Stop the watch timer** after that run, never during one (`systemctl disable --now lilith-career-watch.timer`;
+     wait until the service is `inactive`).
+  3. **Record two fixed times** for that account:
+     - **T_kept:** the `cursor_kept=` value of that run's `CAREER FETCH LIMIT REACHED` line;
+     - **T_run:** that run's start time, from the journal.
 
-  Nothing is skipped without that deliberate step.
+     T_run is the cutoff. It does not change during the review.
+  4. **The owner's explicit approval** covers every potentially unprocessed message of that account from T_kept up to
+     T_run. The owner reviews that range in Gmail by hand, or accepts it as is. Without this approval, the cursor is
+     not moved.
+  5. **Only then:** back up `career_ingest_state.json`, then set that account's `last_scan_epoch` to **T_run**, as the
+     identity user. **Never use the time the review finished.**
+     - Messages that arrive during the review are newer than T_run.
+     - So the first run after the restart reads them, with the usual overlap as margin.
+  6. **Start the timer.** Check the first run: no `CAREER FETCH LIMIT REACHED`, and `classifier_failed=0`.
+
+  Nothing is skipped without that deliberate, owner-approved step.
 - **Notified by audit id.** Notifications are marked by audit id, not by "the latest row for this application".
 
 ## Entity resolver (A2b)
