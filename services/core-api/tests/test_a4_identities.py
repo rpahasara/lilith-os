@@ -325,6 +325,21 @@ class CareerIdentity(Tmp):
         self.assertEqual(type(out.subprocess).__name__, "IsolatedSubprocess")
         self.assertTrue(callable(out.load_credentials))
 
+    def test_ingest_exits_non_zero_when_it_left_work(self):
+        import career_ingest_api
+        import career_intake_client
+        clean = {"counts": {"classifier_failed": 0}, "fetch_limit_reached": []}
+        for result, code in ((clean, 0), (dict(clean, counts={"classifier_failed": 2}), 3),
+                             (dict(clean, fetch_limit_reached=["secondary"]), 3)):
+            with self.subTest(result=result), \
+                    mock.patch.object(self.ci, "prepare_extractor", return_value=None), \
+                    mock.patch.object(career_intake_client, "CareerIntakeClient", return_value=None), \
+                    mock.patch.object(career_ingest_api, "run", return_value=result), \
+                    mock.patch("builtins.print") as printed:
+                self.assertEqual(self.ci.ingest({}), code)
+                lines = [c.args[0] for c in printed.call_args_list]
+                self.assertEqual(any(x.startswith("CAREER INGEST DEGRADED") for x in lines), code == 3)
+
     def test_state_directory_is_required(self):
         with self.assertRaises(SystemExit):
             self.ci.state_dir({})
