@@ -170,7 +170,8 @@ def views_state():
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         f = line.split(" ")
         if f[4].startswith(str(VIEWS) + "/"):
-            out[f[4]] = sorted(set(f[5].split(",")) & {"ro", "rw", "idmapped"})
+            out[f[4]] = sorted(set(f[5].split(",")) & {"ro", "rw", "idmapped"}) + [
+                t.split(":")[0] for t in f[6:f.index("-")] if t.startswith(("shared:", "master:"))]
     return out
 
 
@@ -405,7 +406,8 @@ def checks_views(token, harness):
     check("V04", "outside the two views: no Hermes home, credential, env or code write", all(v != "OK" for v in outside.values()),
           outside)
     vs = views_state()
-    check("V05", "exactly two views, both read-only and idmapped", sorted(vs) == [str(VIEWS / "memories"), str(VIEWS / "productivity")]
+    check("V05", "exactly two views, both read-only, idmapped and private (nothing propagates into them)",
+          sorted(vs) == [str(VIEWS / "memories"), str(VIEWS / "productivity")]
           and all(v == ["idmapped", "ro"] for v in vs.values()), vs)
     st = os.stat(VIEWS)
     check("V06", "view root is root 0700", (st.st_uid, st.st_mode & 0o777) == (0, 0o700), oct(st.st_mode & 0o777))

@@ -11,13 +11,17 @@ appear owned by the reader, read-only. Nothing on disk changes.
   a4_views.py umount [--root DIR]
   a4_views.py status [--root DIR]
 
-mount   (as root, from the unit's ExecStartPre=+) creates <root>/<NAME> for each view: a non-recursive, read-only
+mount   (as root, from lilith-core-views.service) creates <root>/<NAME> for each view: a non-recursive, read-only
         bind of DIR, idmapped so that the writer's uid/gid appear as the reader's. Every other id appears as the
-        overflow id (nobody). Each view is verified before the service may start: a mount point, read-only and
-        idmapped in /proc/self/mountinfo, its root owned by the reader, and creating a file in it fails. Any failure
-        removes what was mounted and exits non-zero, so the service does not start with a missing or wrong view
-        (util-linux leaves a plain bind mounted when attaching the idmapping fails; that is detected and removed).
-umount  (ExecStopPost=+) unmounts every view under root and removes the directories. Missing views are fine.
+        overflow id (nobody). Each view is then made a private mount: a bind of a directory on a shared mount (the
+        host's / is shared) joins the source's peer group, so a mount made under DIR later would appear in the view
+        and in the service's sandbox. Each view is verified before the service may start: a mount point, read-only,
+        idmapped and private (no shared: or master: propagation) in /proc/self/mountinfo, its root owned by the
+        reader, and creating a file in it fails. Any failure removes what was mounted and exits non-zero, so the
+        service does not start with a missing or wrong view (util-linux leaves a plain bind mounted when attaching the
+        idmapping fails; that is detected and removed).
+umount  (ExecStop of the views unit) unmounts every view under root and removes the directories. Missing views
+        are fine.
 status  prints what is mounted under root. Reads only.
 
 <root> (default /run/lilith-core-views) is root:root 0700: nobody but root and the unit's own bind mounts reach the
@@ -47,12 +51,13 @@ class ViewError(RuntimeError):
 
 
 def _mountinfo() -> dict:
-    """mount point -> per-mount options, from this process's mount table (octal escapes decoded)."""
+    """mount point -> per-mount options plus propagation tags (shared:N, master:N, ...), from this process's mount
+    table (octal escapes decoded). The last entry for a point is the one on top."""
     out = {}
     for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
         fields = line.split(" ")
         point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
-        out[point] = set(fields[5].split(","))
+        out[point] = set(fields[5].split(",")) | set(fields[6:fields.index("-")])
     return out
 
 
@@ -94,6 +99,8 @@ def _verify(point: Path, reader_uid: int, reader_gid: int) -> None:
         raise ViewError(f"not mounted: {point}")
     if "ro" not in opts or "idmapped" not in opts:
         raise ViewError(f"view is not read-only and idmapped: {point} {sorted(opts)}")
+    if any(o.startswith(("shared:", "master:")) for o in opts):
+        raise ViewError(f"view is not private (mounts would propagate into it): {point} {sorted(opts)}")
     st = os.stat(point)
     if (st.st_uid, st.st_gid) != (reader_uid, reader_gid):
         raise ViewError(f"view root is not owned by the reader: {point}")
@@ -135,6 +142,9 @@ def mount(writer: str, reader: str, views: list, root: Path = ROOT) -> dict:
                                   capture_output=True, text=True)
             if proc.returncode != 0:
                 raise ViewError(f"mount failed for {name}: {proc.stderr.strip()[-200:]}")
+            proc = subprocess.run([MOUNT, "--make-private", str(point)], capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise ViewError(f"could not make {name} private: {proc.stderr.strip()[-200:]}")
             _verify(point, r_uid, r_gid)
     except BaseException:
         for point in reversed(done):
