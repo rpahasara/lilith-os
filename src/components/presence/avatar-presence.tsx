@@ -21,6 +21,7 @@ import type { RareMotionState, RareTurnSide } from "@/lib/hsin-rare-motion";
 import type { OrchestratorReadout } from "@/lib/hsin-motion-orchestrator";
 import { lilithPresenceDirector, expressionStateForRequest, resolveAttentionPoint } from "@/lib/presence/presence-director";
 import { createPresenceProfiles, PRESENCE_SCENARIOS } from "@/lib/presence/presence-profiles";
+import { presenceRenderReport } from "@/lib/presence/renderer-report";
 import type { NamedAttentionTarget, PresenceExpression, PresenceScenario } from "@/lib/presence/presence-types";
 import type {
   AmbientVariationName,
@@ -221,14 +222,29 @@ const AvatarScene = dynamic(
   },
 );
 
+/**
+ * Under reduced motion she stays, fully: the same model, expressions,
+ * blinking, eye movement, lip-sync and relaxed idle. Only the large
+ * self-initiated body motion (the ambient/rare orchestrator) pauses and head
+ * attention is halved; the owner's motion setting is honoured without
+ * replacing her.
+ */
+export const REDUCED_MOTION_HEAD_ATTENTION = 0.5;
+
 export function AvatarPresence({
   signal,
   paused = false,
+  reducedMotion = false,
 }: {
   signal: PresenceSignal;
   paused?: boolean;
+  reducedMotion?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  // The renderer's code is loading (next/dynamic); AvatarScene moves this on.
+  useEffect(() => {
+    if (presenceRenderReport.getStage() === null) presenceRenderReport.setStage("module");
+  }, []);
   const directorState = useSyncExternalStore(
     lilithPresenceDirector.subscribe,
     lilithPresenceDirector.getSnapshot,
@@ -607,7 +623,9 @@ export function AvatarPresence({
         attentionPoint={attentionPoint}
         centerEyesSequence={centerEyesSequence}
         headAttentionEnabled={headAttentionEnabled}
-        headAttentionStrength={headAttentionStrength}
+        headAttentionStrength={
+          reducedMotion ? headAttentionStrength * REDUCED_MOTION_HEAD_ATTENTION : headAttentionStrength
+        }
         ambientIdleEnabled={ambientIdleEnabled}
         ambientTriggerSequence={ambientTriggerSequence}
         ambientTriggerVariation={ambientTriggerVariation}
@@ -619,7 +637,7 @@ export function AvatarPresence({
         rareTriggerSequence={rareTriggerSequence}
         rareTurnSide={rareTurnSide}
         onRareStateChange={setRareState}
-        orchestratorEnabled={orchestratorEnabled}
+        orchestratorEnabled={orchestratorEnabled && !reducedMotion}
         orchestratorFastTest={orchestratorFastTest}
         orchestratorRareAuto={orchestratorRareAuto}
         onOrchestratorStateChange={setOrchestratorState}

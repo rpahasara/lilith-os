@@ -15,7 +15,7 @@ import {
   detectWebGL, usePresencePreference, useReducedMotion, writePresencePreference,
   type PresencePreference,
 } from "@/lib/presence/capabilities";
-import { presenceRenderReport, type PresenceRenderReport } from "@/lib/presence/renderer-report";
+import { presenceRenderReport, type PresenceFailure, type PresenceRenderReport } from "@/lib/presence/renderer-report";
 import { browserVoiceStorage, voiceSettings } from "@/lib/voice/voice-settings";
 import { lilithSpeech } from "@/lib/voice/speech-controller";
 import { cn } from "@/lib/utils";
@@ -200,9 +200,35 @@ const RENDER_WORDS: Record<PresenceRenderReport["reason"], string> = {
   "preference-off": "Off, as set in Preferences",
   "reduced-motion": "Still image: this device asks for reduced motion",
   "no-webgl": "Still image: this browser cannot use WebGL",
-  performance: "Still image: the frame rate stayed too low (reload to try again)",
+  performance: "Still image: the frame rate stayed too low (she is tried again shortly)",
   error: "Still image: the renderer failed",
 };
+
+const STAGE_WORDS: Record<PresenceFailure["stage"], string> = {
+  module: "loading the renderer's code",
+  context: "creating the WebGL context",
+  loading: "downloading or reading her model",
+  initialising: "preparing her model",
+  rendering: "drawing",
+  "graphics-recovery": "recovering lost graphics",
+  unknown: "an unknown stage",
+};
+
+/** The last renderer problem in this tab: the stage it happened in and the sanitized error. */
+export function failureLine(report: PresenceRenderReport | null): string | null {
+  const f = report?.failure;
+  if (!f) return null;
+  return `Failed while ${STAGE_WORDS[f.stage]}: ${f.detail}`;
+}
+
+/** Automatic recoveries and graphics context losses in this tab, when any happened. */
+export function recoveryLine(report: PresenceRenderReport | null): string | null {
+  if (!report || (report.recoveries === 0 && report.contextLosses === 0)) return null;
+  const parts: string[] = [];
+  if (report.contextLosses > 0) parts.push(`${report.contextLosses} graphics context loss${report.contextLosses === 1 ? "" : "es"}`);
+  if (report.recoveries > 0) parts.push(`${report.recoveries} automatic ${report.recoveries === 1 ? "retry" : "retries"}`);
+  return parts.join(" · ");
+}
 
 export function presenceLine(report: PresenceRenderReport | null): { text: string; tone: "green" | "amber" | "faint" } {
   if (!report) return { text: "Not measured yet in this tab", tone: "faint" };
@@ -235,6 +261,8 @@ function DeviceCard() {
   const [webgl, setWebgl] = useState<boolean | null>(null);
   useEffect(() => setWebgl(detectWebGL()), []);
   const presence = presenceLine(report);
+  const problem = failureLine(report);
+  const recoveries = recoveryLine(report);
 
   const voice =
     speech.lastResult === "ok" ? "The last reply was spoken"
@@ -254,6 +282,12 @@ function DeviceCard() {
             <StatusBadge label={presence.text} tone={presence.tone} />
           </span>
         </Row>
+        {problem && (
+          <Row label="Last renderer problem" hint={`Recorded ${ago(report!.failure!.at, now)} in this tab.`}>
+            <span className="break-words font-mono text-xs" data-presence-failure={report!.failure!.stage}>{problem}</span>
+          </Row>
+        )}
+        {recoveries && <Row label="Presence recovery">{recoveries}</Row>}
         <Row label="WebGL">{webgl === null ? "Checking…" : webgl ? "Available" : "Not available"}</Row>
         <Row label="Reduced motion" hint="Set by your device. LILITH follows it.">{reduced ? "On" : "Off"}</Row>
         <Row label="Spoken replies">{voice}</Row>
