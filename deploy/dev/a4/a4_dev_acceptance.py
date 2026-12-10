@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """A4 integrated DEV acceptance: install the service identities on DEV with synthetic data, test them, roll back and
-clean up. Run as root inside the DEV container (lilith-dev), never on PROD.
+clean up. Run as root on DEV, never on PROD. The Core API reads the Hermes directories through idmapped views
+(deploy/a4/a4_views.py), which a user-namespaced container such as lilith-dev cannot create: there the API
+refuses to start (K01-K03 fail closed). The views themselves are validated by a4_views_validation.py.
 
   python3 a4_dev_acceptance.py run --tree DIR --sha SHA40 [--out DIR] [--keep]
 
@@ -9,7 +11,7 @@ The tree is a checkout of the repository at SHA. The run uses the real A4 toolin
 
   setup     synthetic lilith home under /home/a4acc-lilith (memories, productivity state, Google token files,
             a Discord sink), a synthetic lilith.db and learning ledger in the old layout, owned by lilith;
-  install   identities, root-owned releases, venvs, synthetic DEV credentials, configs, read ACLs, the database and
+  install   identities, root-owned releases, venvs, synthetic DEV credentials, configs, the database and
             ledger moves, unit files, and DEV-only runtime drop-ins (/run/systemd/system) that change ports and point
             at the synthetic home, so the running DEV services are never touched;
   checks    Core API as lilith-core; Command Center reads; the credential matrix over HTTP; loopback observe and
@@ -299,8 +301,6 @@ def install(tree: Path, sha: str) -> dict:
         "base_url": f"http://127.0.0.1:{PROVIDER_PORT}/v1", "model": "a4-dev-fake", "timeout_seconds": 30,
         "max_output_tokens": 512}), mode=0o644)
     os.chmod("/etc/lilith-career", 0o755)
-    # Read ACLs for the Core API on exactly the two Hermes directories it reads.
-    a4(tree, "acl", "--user", "lilith-core", "--path", H / "memories", "--path", H / "automation/productivity")
     # The database and the ledger move to their identities.
     for d, owner in (("/var/lib/lilith-core", "lilith-core"), ("/var/lib/lilith-learning", "lilith-learning")):
         Path(d).mkdir(mode=0o700)
@@ -320,10 +320,11 @@ def dropins(creds):
     """DEV-only runtime overrides: other ports, the synthetic home, the DEV career entry. Gone on reboot too."""
     run = Path("/run/systemd/system")
     conf = {
+        "lilith-core-views.service": f"""[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 -I -B /opt/lilith-core/current/a4/a4_views.py mount --writer lilith --reader lilith-core --view memories={H}/memories --view productivity={H}/automation/productivity
+""",
         "lilith-core-api.service": f"""[Service]
-BindReadOnlyPaths=
-BindReadOnlyPaths={H}/memories:/run/lilith-core/hermes-view/memories
-BindReadOnlyPaths={H}/automation/productivity:/run/lilith-core/hermes-view/automation/productivity
 ExecStart=
 ExecStart=/opt/lilith-core/venv/bin/python -I -B -m uvicorn --app-dir /opt/lilith-core/current/core-api app:app --host 127.0.0.1 --port {API_PORT}
 """,

@@ -1,0 +1,14 @@
+# Phase A4: read-only idmapped views of the two Hermes directories the Core API reads (a4_views.py). In each view the
+# agent's files appear owned by lilith-core, read-only; nothing on disk changes and the agent's writers are untouched.
+# Runs as root in the host mount namespace (no sandbox option here on purpose: any of them would give this unit its own
+# namespace and the mounts would not reach the host). Pulled in by lilith-core-api (Requires=/After=); PartOf= makes
+# every stop or restart of the API unmount and re-create the views. Not enabled on its own.
+[Unit]
+Description=LILITH Core API read-only views (lilith-core, Phase A4)
+PartOf=lilith-core-api.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I -B /opt/lilith-core/current/a4/a4_views.py mount --writer lilith --reader lilith-core --view memories=/home/lilith/.hermes/memories --view productivity=/home/lilith/.hermes/automation/productivity
+ExecStop=/usr/bin/python3 -I -B /opt/lilith-core/current/a4/a4_views.py umount
