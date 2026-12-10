@@ -38,9 +38,11 @@ export interface PlatformSnapshot {
 
 const KNOWN: Record<string, { name: string; role: PlatformRole }> = {
   "lilith-os-api.service": { name: "Core API", role: "platform" },
+  "lilith-core-api.service": { name: "Core API", role: "platform" },   // Phase A4, reported once in service
   "hermes-gateway.service": { name: "Conversation gateway", role: "platform" },
   "lilith-gmail-watcher.timer": { name: "Gmail watcher", role: "automation" },
   "lilith-career-watcher.timer": { name: "Career watcher", role: "automation" },
+  "lilith-career-watch.timer": { name: "Career watcher", role: "automation" },   // Phase A4
   "lilith-meeting-prep.timer": { name: "Meeting prep", role: "automation" },
   "lilith-morning-brief.timer": { name: "Morning brief", role: "automation" },
 };

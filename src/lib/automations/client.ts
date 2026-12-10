@@ -33,6 +33,11 @@ const KNOWN: Record<string, { name: string; purpose: string }> = {
     name: "Core API",
     purpose: "Serves the Lilith OS API — the backbone every module talks to.",
   },
+  // Phase A4: the same job under its own identity. The backend reports this unit only once it is in service.
+  "lilith-core-api.service": {
+    name: "Core API",
+    purpose: "Serves the Lilith OS API — the backbone every module talks to.",
+  },
   "hermes-gateway.service": {
     name: "Model Gateway",
     purpose: "Routes and load-balances every LLM call across providers.",
@@ -42,6 +47,10 @@ const KNOWN: Record<string, { name: string; purpose: string }> = {
     purpose: "Monitors your inbox for career, meeting, and follow-up signals.",
   },
   "lilith-career-watcher.timer": {
+    name: "Career Watcher",
+    purpose: "Scans job sources and keeps the career pipeline up to date.",
+  },
+  "lilith-career-watch.timer": {
     name: "Career Watcher",
     purpose: "Scans job sources and keeps the career pipeline up to date.",
   },
@@ -56,7 +65,7 @@ const KNOWN: Record<string, { name: string; purpose: string }> = {
 };
 
 function classifyKind(unit: string): UnitKind {
-  if (unit.includes("watcher")) return "watcher";
+  if (unit.includes("watcher") || unit === "lilith-career-watch.timer") return "watcher";
   if (unit.includes("agent")) return "agent";
   if (unit.endsWith(".service")) return "service";
   if (unit.endsWith(".timer")) return "timer";

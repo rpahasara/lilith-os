@@ -358,16 +358,46 @@ def systemctl_state(unit):
     return state
 
 
+# The units the System and Automations views report. Phase A4 moved two jobs to new units (the career watcher to
+# lilith-career-watch, the Core API to lilith-core-api). Each slot reports the unit that is in service: the new unit
+# once it is enabled or running, the legacy unit otherwise (before activation, and after a rollback). A new unit that
+# is only installed never stands in for the legacy one, and the chosen unit's own state is reported, so a stopped or
+# failed new unit shows as such, never as healthy.
+MONITORED_UNITS = (
+    "hermes-gateway.service",
+    "lilith-gmail-watcher.timer",
+    "lilith-meeting-prep.timer",
+    "lilith-morning-brief.timer",
+    "lilith-career-watcher.timer",
+    "lilith-os-api.service",
+)
+A4_SUCCESSORS = {
+    "lilith-career-watcher.timer": "lilith-career-watch.timer",
+    "lilith-os-api.service": "lilith-core-api.service",
+}
+
+
+def _unit_in_service(unit):
+    """Enabled, or running now. Only a unit systemd has loaded counts; an unreadable one does not."""
+    try:
+        proc = _systemctl_show(unit, ["LoadState", "UnitFileState", "ActiveState"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    v = _kv(proc.stdout)
+    return v.get("LoadState") == "loaded" and (
+        v.get("UnitFileState") == "enabled" or v.get("ActiveState") in ("active", "activating", "reloading"))
+
+
+def monitored_units():
+    return [A4_SUCCESSORS[u] if u in A4_SUCCESSORS and _unit_in_service(A4_SUCCESSORS[u]) else u
+            for u in MONITORED_UNITS]
+
+
 @app.get("/system/status")
 def system_status():
-    units = [
-        "hermes-gateway.service",
-        "lilith-gmail-watcher.timer",
-        "lilith-meeting-prep.timer",
-        "lilith-morning-brief.timer",
-        "lilith-career-watcher.timer",
-        "lilith-os-api.service",
-    ]
+    units = monitored_units()
 
     return {
         "time_utc": datetime.now(timezone.utc).isoformat(),
@@ -444,14 +474,7 @@ def os_overview():
     finally:
         conn.close()
 
-    units = [
-        "hermes-gateway.service",
-        "lilith-gmail-watcher.timer",
-        "lilith-meeting-prep.timer",
-        "lilith-morning-brief.timer",
-        "lilith-career-watcher.timer",
-        "lilith-os-api.service",
-    ]
+    units = monitored_units()
 
     services = [
         systemctl_state(unit)
