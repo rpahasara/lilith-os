@@ -111,6 +111,19 @@ export async function runAutomationsStatusSelfTest(): Promise<Result[]> {
         // System has no "running" for a timer: it shows a running timer as Scheduled
         (deriveStatus(u) === "running" && u.unit.endsWith(".timer") && unitState("timer", u) === "scheduled")));
 
+  /* Phase A4 units ------------------------------------------------------------ */
+  const watch = { ...UNITS.career, unit: "lilith-career-watch.timer" };
+  const coreApi = { ...UNITS.api, unit: "lilith-core-api.service" };
+  check("A4 units keep the legacy names, purposes and kinds",
+    normalizeUnit(watch).name === normalizeUnit(UNITS.career).name && normalizeUnit(watch).kind === "watcher" &&
+      normalizeUnit(watch).purpose === normalizeUnit(UNITS.career).purpose &&
+      normalizeUnit(coreApi).name === "Core API" && normalizeUnit(coreApi).kind === normalizeUnit(UNITS.api).kind);
+  check("an A4 unit's status comes from its own systemd words, never assumed healthy",
+    normalizeUnit(watch).status === normalizeUnit(UNITS.career).status &&
+      deriveStatus({ ...coreApi, active: "inactive", sub: "dead" }) === "inactive" &&
+      deriveStatus({ ...coreApi, active: "failed", sub: "failed", result: "exit-code" }) === "failed" &&
+      deriveStatus({ unit: coreApi.unit, available: false, type: "service" }) === "unknown");
+
   /* last result and failure count ------------------------------------------- */
   check("the last result reads systemd's Result word",
     normalizeResult("success") === "success" && normalizeResult("exit-code") === "failure" &&

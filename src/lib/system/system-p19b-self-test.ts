@@ -65,6 +65,19 @@ export async function runSystemP19bSelfTest(): Promise<Result[]> {
   check("restarts and run times are carried only when reported", by("hermes-gateway.service")?.restarts === 2 && by("lilith-morning-brief.timer")?.restarts === null && by("lilith-gmail-watcher.timer")?.nextRun === "2026-03-04T10:00:00+00:00");
   const auto = automationSummary(p?.units ?? []);
   check("automation summary counts what was reported", auto.total === 4 && auto.scheduled === 1 && auto.failed === 1 && auto.unknown === 1 && auto.idle === 1, JSON.stringify(auto));
+  /* Phase A4: the backend reports lilith-core-api / lilith-career-watch once they are in service. */
+  const migrated = platformFrom({ ...STATUS, services: STATUS.services.map((u) =>
+    u.unit === "lilith-os-api.service" ? { ...u, unit: "lilith-core-api.service" } :
+      u.unit === "lilith-career-watcher.timer" ? { ...u, unit: "lilith-career-watch.timer" } : u) });
+  const mBy = (id: string) => migrated?.units.find((u) => u.id === id);
+  check("A4 units keep the same names and roles, and are listed, not counted as unknown",
+    mBy("lilith-core-api.service")?.name === "Core API" && mBy("lilith-core-api.service")?.role === "platform" &&
+      mBy("lilith-career-watch.timer")?.name === "Career watcher" && mBy("lilith-career-watch.timer")?.role === "automation" &&
+      migrated?.unlisted === p?.unlisted && migrated?.units.length === p?.units.length);
+  check("an A4 unit is read from its own systemd words: stopped is not healthy",
+    unitState("service", { available: true, active: "inactive", sub: "dead", result: "success" }) !== "running" &&
+      platformFrom({ services: [{ unit: "lilith-core-api.service", available: true, active: "failed", sub: "failed", result: "exit-code" }] })?.units[0]?.state === "failed" &&
+      platformFrom({ services: [{ unit: "lilith-career-watch.timer", available: true, active: "inactive", sub: "dead", result: "success" }] })?.units[0]?.state === "idle");
   check("a body that is not a status report gives no platform", platformFrom(null) === null && platformFrom({}) === null && platformFrom({ services: "x" }) === null);
 
   /* the same probe, no extra request ---------------------------------------------------- */
