@@ -2,7 +2,7 @@
 """Phase A4 identities, data custody and backups: source-level tests. TEST_ONLY; synthetic; throwaway files.
 
 The full install runs as root in the DEV acceptance (deploy/dev/a4/a4_dev_acceptance.py). These tests cover what can
-be checked without root: the database move's verification, the FORGET restore guard, rotation, the ACL encoding, the
+be checked without root: the database move's verification, the FORGET restore guard, rotation, the
 release file map, the unit files' hardening, the career identity's wiring and the Core API's redactor source.
 """
 import hashlib
@@ -11,7 +11,6 @@ import importlib.util
 import json
 import os
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
@@ -215,15 +214,9 @@ class InstallMap(unittest.TestCase):
         self.assertEqual(set(self.i.RELEASE_FILES), set(self.i.IDENTITIES))
         self.assertEqual(set(self.i.MODULES), set(self.i.IDENTITIES))
 
-    def test_acl_blob_grants_read_only_to_the_user(self):
-        blob = self.i._acl_blob(0o700, 1234, 4)
-        version, = struct.unpack_from("<I", blob)
-        entries = [struct.unpack_from("<HHI", blob, 4 + 8 * k) for k in range((len(blob) - 4) // 8)]
-        self.assertEqual(version, 2)
-        self.assertEqual(entries, [(0x01, 7, 0xFFFFFFFF), (0x02, 4, 1234), (0x04, 0, 0xFFFFFFFF),
-                                   (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)])
-        dir_blob = self.i._acl_blob(0o700, 1234, 5)
-        self.assertEqual(struct.unpack_from("<HHI", dir_blob, 12), (0x02, 5, 1234))
+    def test_the_acl_grant_is_gone_and_the_views_helper_ships_with_the_core_release(self):
+        self.assertFalse(hasattr(self.i, "acl"))
+        self.assertIn(("deploy/a4/a4_views.py", "a4"), self.i.RELEASE_FILES["lilith-core"])
 
 
 class Units(unittest.TestCase):
@@ -269,6 +262,28 @@ class Units(unittest.TestCase):
         self.assertIn("Environment=LILITH_REDACTOR_DIR=/opt/lilith-core/current/core-api", text)
         self.assertIn("BindReadOnlyPaths=", text)
         self.assertNotIn("BindPaths=", text.replace("BindReadOnlyPaths=", ""))
+
+    def test_core_api_reads_hermes_only_through_the_two_verified_idmapped_views(self):
+        lines = [l for l in self.unit("lilith-core-api.service").splitlines() if not l.startswith("#")]
+        binds = [l for l in lines if l.startswith("BindReadOnlyPaths=")]
+        self.assertEqual(binds, [
+            "BindReadOnlyPaths=/run/lilith-core-views/memories:/run/lilith-core/hermes-view/memories",
+            "BindReadOnlyPaths=/run/lilith-core-views/productivity:/run/lilith-core/hermes-view/automation/productivity"])
+        self.assertIn("Requires=lilith-core-views.service", lines)
+        self.assertIn("After=network.target lilith-core-views.service", lines)
+        self.assertFalse([l for l in lines if "=+" in l or "=-/home" in l])
+        for l in lines:
+            self.assertFalse(l.startswith(("AmbientCapabilities=", "CapabilityBoundingSet=", "PrivateUsers=")), l)
+        views = [l for l in self.unit("lilith-core-views.service").splitlines() if l and not l.startswith("#")]
+        helper = "/usr/bin/python3 -I -B /opt/lilith-core/current/a4/a4_views.py"
+        self.assertEqual(views, [
+            "[Unit]", "Description=LILITH Core API read-only views (lilith-core, Phase A4)",
+            "PartOf=lilith-core-api.service", "[Service]", "Type=oneshot", "RemainAfterExit=yes",
+            f"ExecStart={helper} mount --writer lilith --reader lilith-core "
+            "--view memories=/home/lilith/.hermes/memories --view productivity=/home/lilith/.hermes/automation/productivity",
+            f"ExecStop={helper} umount"])
+        self.assertIn("User=lilith-core", lines)
+        self.assertIn("NoNewPrivileges=yes", lines)
 
 
 class Redactor(Tmp):

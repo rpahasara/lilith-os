@@ -1,10 +1,14 @@
 # Phase A4: the Core API as its own identity. lilith.db is owned by lilith-core; code is a root-owned release.
 # Tokens come from the root-only EnvironmentFile (systemd reads it as root). The API reads two Hermes directories
-# read-only through bind mounts (POSIX ACL read for lilith-core on exactly those directories: a4_install.py acl).
+# read-only through idmapped views (a4_views.py): files the agent owns appear owned by lilith-core, read-only, so
+# the agent's own writers (0600 files, mode resets, new directories) never cut the API off and nothing on disk
+# changes. lilith-core-views.service mounts them as root; the API itself gets no privilege. A missing or wrong view
+# stops the start: the views unit is required and the binds below have no '-' prefix.
 # Paths for the capture, Privacy and erasure-ledger stores are set in api.env once A4-0 has assigned their custody.
 [Unit]
 Description=LILITH Core API (lilith-core, Phase A4)
-After=network.target
+After=network.target lilith-core-views.service
+Requires=lilith-core-views.service
 
 [Service]
 Type=simple
@@ -19,8 +23,8 @@ Environment=LILITH_REDACTOR_DIR=/opt/lilith-core/current/core-api
 RuntimeDirectory=lilith-core/hermes-view/memories lilith-core/hermes-view/automation/productivity
 StateDirectory=lilith-core
 StateDirectoryMode=0700
-BindReadOnlyPaths=-/home/lilith/.hermes/memories:/run/lilith-core/hermes-view/memories
-BindReadOnlyPaths=-/home/lilith/.hermes/automation/productivity:/run/lilith-core/hermes-view/automation/productivity
+BindReadOnlyPaths=/run/lilith-core-views/memories:/run/lilith-core/hermes-view/memories
+BindReadOnlyPaths=/run/lilith-core-views/productivity:/run/lilith-core/hermes-view/automation/productivity
 ExecStart=/opt/lilith-core/venv/bin/python -I -B -m uvicorn --app-dir /opt/lilith-core/current/core-api app:app --host 127.0.0.1 --port 8765
 Restart=on-failure
 RestartSec=5

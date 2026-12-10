@@ -5,7 +5,6 @@
   a4_install.py release    --identity ID --tree REPO --sha SHA40 [--module FILE ...]
   a4_install.py verify     --identity ID
   a4_install.py flip       --identity ID --sha SHA40
-  a4_install.py acl        --user USER --path DIR [--path DIR ...]
   a4_install.py credential --identity ID --name NAME           (DEV: synthetic credentials only)
   a4_install.py units      --src DIR [--dest /etc/systemd/system]
 
@@ -15,9 +14,6 @@ release     copies exactly the identity's files from a checked-out tree at SHA i
             root:root, directories 0755, files 0644, writes MANIFEST.sha256, verifies it and flips
             /opt/<id>/current atomically. The previous release stays for rollback (`flip` back to it). The service
             can then neither modify its own code nor can the agent (A1 P14).
-acl         grants USER read access to DIR and everything under it (directories r-x, files r--) and sets a default
-            ACL so files created later are readable too. Only read is granted. Written as POSIX ACL extended
-            attributes directly, so no extra package is needed.
 credential  writes 32 random bytes (base64url) to /etc/credstore/<id>/<name>, root 0600, and prints only a 12-hex
             fingerprint. For DEV synthetic runs; PROD issuance is a separately approved step (A4 v3 §9).
 units       installs the unit files and drop-ins from DIR and runs daemon-reload. It enables and starts nothing.
@@ -33,7 +29,6 @@ import pwd
 import secrets
 import shutil
 import stat
-import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -52,7 +47,8 @@ MODULES = {"lilith-core": ("core-api", ("redact_sensitive.py",)),
 RELEASE_FILES = {
     "lilith-core": [("services/core-api/app.py", "core-api"), ("services/core-api/lilith_memory/*.py",
                                                                   "core-api/lilith_memory"),
-                    ("deploy/a4/a4_backup.py", "a4"), ("deploy/a4/a4_db_move.py", "a4")],
+                    ("deploy/a4/a4_backup.py", "a4"), ("deploy/a4/a4_db_move.py", "a4"),
+                    ("deploy/a4/a4_views.py", "a4")],
     "lilith-career": [("deploy/prod/career/*.py", "career")],
     "lilith-learning": [("deploy/dev/learning/*.py", "learning"), ("deploy/prod/lilith_router/*.py", "lilith_router"),
                         ("deploy/prod/lilith_router/router.yaml", "lilith_router")],
@@ -188,40 +184,6 @@ def flip(identity: str, sha: str) -> dict:
     return {"identity": identity, "current": sha}
 
 
-# POSIX ACL xattr (version 2): little-endian header u32 version, then entries (u16 tag, u16 perm, u32 id).
-_ACL_USER_OBJ, _ACL_USER, _ACL_GROUP_OBJ, _ACL_MASK, _ACL_OTHER = 0x01, 0x02, 0x04, 0x10, 0x20
-_UNDEFINED = 0xFFFFFFFF
-
-
-def _acl_blob(mode: int, uid: int, perm: int) -> bytes:
-    owner, group, other = (mode >> 6) & 7, (mode >> 3) & 7, mode & 7
-    entries = [(_ACL_USER_OBJ, owner, _UNDEFINED), (_ACL_USER, perm, uid), (_ACL_GROUP_OBJ, group, _UNDEFINED),
-               (_ACL_MASK, group | perm, _UNDEFINED), (_ACL_OTHER, other, _UNDEFINED)]
-    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, p, i) for t, p, i in entries)
-
-
-def acl(user: str, paths: list) -> dict:
-    _root()
-    uid = pwd.getpwnam(user).pw_uid
-    count = 0
-    for top in paths:
-        top = Path(top)
-        if not top.is_dir() or top.is_symlink():
-            raise InstallError(f"not a directory: {top}")
-        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
-            dmode = os.lstat(dirpath).st_mode & 0o777
-            os.setxattr(dirpath, "system.posix_acl_access", _acl_blob(dmode, uid, 5))
-            os.setxattr(dirpath, "system.posix_acl_default", _acl_blob(dmode & 0o700, uid, 4))
-            count += 1
-            for f in filenames:
-                p = os.path.join(dirpath, f)
-                st = os.lstat(p)
-                if stat.S_ISREG(st.st_mode):
-                    os.setxattr(p, "system.posix_acl_access", _acl_blob(st.st_mode & 0o777, uid, 4))
-                    count += 1
-    return {"user": user, "read_granted_entries": count}
-
-
 def credential(identity: str, name: str) -> dict:
     _root()
     if not name.replace("_", "").isalnum():
@@ -276,9 +238,6 @@ def main(argv=None) -> int:
     f = sub.add_parser("flip")
     f.add_argument("--identity", required=True, choices=IDENTITIES)
     f.add_argument("--sha", required=True)
-    a = sub.add_parser("acl")
-    a.add_argument("--user", required=True)
-    a.add_argument("--path", required=True, action="append")
     c = sub.add_parser("credential")
     c.add_argument("--identity", required=True)
     c.add_argument("--name", required=True)
@@ -295,8 +254,6 @@ def main(argv=None) -> int:
             out = verify(args.identity)
         elif args.cmd == "flip":
             out = flip(args.identity, args.sha)
-        elif args.cmd == "acl":
-            out = acl(args.user, args.path)
         elif args.cmd == "credential":
             out = credential(args.identity, args.name)
         else:
