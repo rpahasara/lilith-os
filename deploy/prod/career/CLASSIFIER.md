@@ -37,6 +37,8 @@ The runtime is wired into ingestion and the resolver by the A4 unit work (c4).
   - the prompt as the single user message, `n=1`, no streaming and no tools;
   - an HTTPS endpoint, or the loopback provider gate;
   - environment proxies ignored, redirects never followed, prompt and reply sizes capped.
+  - a fixed, truthful `User-Agent` (`lilith-career-classifier/1.0`): Groq's edge refuses the standard library's
+    default `Python-urllib/x.y` with HTTP 403 (Cloudflare 1010).
 - **The stand-in.** It accepts exactly
   `[HERMES, "--reasoning", "minimal", "-z", <prompt>]` with `capture_output=True, text=True, timeout=120`. Any other
   call, option or `subprocess` attribute raises. The installed module can no longer start Hermes, or anything else.
