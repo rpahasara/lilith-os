@@ -441,6 +441,18 @@ class RequestPolicy(Base):
         self.assertEqual(body, {"model": "TEST_ONLY-model", "messages": [{"role": "user", "content": "TEST_ONLY prompt"}],
                                 "n": 1, "stream": False, "max_tokens": 256})
 
+    def test_the_request_names_this_client_and_carries_only_the_expected_headers(self):
+        p = self.provider()
+        self.assertEqual(cc.complete("TEST_ONLY prompt", self.config(base_url=p.url), KEY), REPLY)
+        headers = {k.lower(): v for k, v in p.requests[0][1].items()}
+        self.assertEqual(headers["user-agent"], "lilith-career-classifier/1.0")
+        self.assertEqual(headers["user-agent"], cc.USER_AGENT)
+        self.assertNotIn("python-urllib", headers["user-agent"].lower())
+        self.assertEqual(headers["authorization"], "Bearer " + KEY)
+        self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(set(headers), {"user-agent", "authorization", "content-type", "content-length",
+                                        "accept-encoding", "host", "connection"})
+
     def test_redirects_are_not_followed_and_proxies_are_ignored(self):
         target = self.provider()
         p = self.provider(redirect_to=target.url + "/chat/completions")

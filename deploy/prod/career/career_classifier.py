@@ -17,7 +17,8 @@ career identity:
   printed.
 - **Request.** One OpenAI-compatible chat completion: the prompt as the single user message, no tools. The endpoint
   is HTTPS, or the loopback provider gate. Proxies from the environment are ignored, redirects are never followed,
-  and request and reply sizes are capped.
+  and request and reply sizes are capped. The request names this client in its User-Agent (`USER_AGENT`): some
+  providers' edges refuse the standard library's default `Python-urllib/x.y`.
 - **Protocol.** The prompt arrives on stdin, the reply text is written to stdout, exit 0. Any failure exits non-zero
   with a short reason on stderr (never the key, prompt or reply).
 
@@ -37,6 +38,7 @@ CONFIG_KEYS = {"base_url", "model", "timeout_seconds", "max_output_tokens", "rea
 MAX_PROMPT_BYTES = 65536
 MAX_REPLY_BYTES = 262144
 LOOPBACK_PREFIXES = ("http://127.0.0.1:", "http://[::1]:")
+USER_AGENT = "lilith-career-classifier/1.0"  # truthful client name; Groq's edge refuses the urllib default (1010)
 
 
 class Refused(Exception):
@@ -123,7 +125,8 @@ def complete(prompt, config, key, opener=None):
     if config["reasoning_effort"]:
         body["reasoning_effort"] = config["reasoning_effort"]
     req = urllib.request.Request(config["base_url"] + "/chat/completions", data=json.dumps(body).encode("utf-8"),
-                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + key,
+                                          "User-Agent": USER_AGENT},
                                  method="POST")
     try:
         with (opener or _opener()).open(req, timeout=config["timeout_seconds"]) as resp:
