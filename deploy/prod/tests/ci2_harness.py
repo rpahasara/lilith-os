@@ -184,10 +184,12 @@ class Router:
         self.W._BREAKER["open_until"] = 0.0
         self.log = self.home / "lilith_router" / "decisions.log"
         cfg = self.gi._config.RouterConfig(enabled=True, mode="live", live_channels=["*"], log_path=str(self.log))
-        for k, v in dict(cognitive_enabled=True, cognitive_mode="live", cognitive_channels=["*"],
-                         goals_enabled=True, goals_mode="live", reasoning_enabled=True, reasoning_mode="live",
-                         workspace_enabled=True, workspace_mode="live", social_lean_enabled=True,
-                         social_lean_channels=["*"], **cfg_overrides).items():
+        settings = dict(cognitive_enabled=True, cognitive_mode="live", cognitive_channels=["*"],
+                        goals_enabled=True, goals_mode="live", reasoning_enabled=True, reasoning_mode="live",
+                        workspace_enabled=True, workspace_mode="live", social_lean_enabled=True,
+                        social_lean_channels=["*"], subject_mode="off")
+        settings.update(cfg_overrides)
+        for k, v in settings.items():
             setattr(cfg, k, v)
         self.cfg = cfg
         self._cfg = mock.patch.object(self.gi._config, "load", return_value=cfg)

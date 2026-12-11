@@ -99,6 +99,11 @@ def render_input_prompt(ri):
     lines.append("USER INTENT: %s" % _clip(ri.get("userIntent"), 500))
     if ri.get("explicitUserConstraints"):
         lines.append("USER CONSTRAINTS: %s" % _clip(ri.get("explicitUserConstraints"), 300))
+    subj = ri.get("conversationSubject")
+    if isinstance(subj, dict) and subj.get("label"):       # CI2 PR-3: what "it / that / they" refer to
+        lines.append("CONVERSATIONAL SUBJECT: %s (%s; resolved by %s). The user's references mean this subject; "
+                     "the beliefs below are about it." % (_clip(subj.get("label"), 160), subj.get("entityType"),
+                                                           subj.get("resolvedBy")))
 
     beliefs = ri.get("relevantBeliefs") or []
     lines.append("\nBELIEFS (durable, reconciled; %d shown):" % len(beliefs))
