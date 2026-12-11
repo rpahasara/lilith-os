@@ -16,7 +16,8 @@ import {
   type VRMAnimation,
 } from "@pixiv/three-vrm-animation";
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { fetchAvatarBytes } from "@/lib/presence/avatar-bytes";
 import type { PresenceSignal } from "@/lib/presence";
 import type {
   NormalizedAttentionPoint,
@@ -64,6 +65,42 @@ const AVATAR_URL = process.env.NEXT_PUBLIC_HSIN_AVATAR_VERSION
   ? `/avatar/hsin-${process.env.NEXT_PUBLIC_HSIN_AVATAR_VERSION}.vrm`
   : "/assets/avatars/Hsin_FINAL_EXPORT_WORKING_FIXED.vrm";
 const RELAXED_IDLE_VRMA_URL = "/assets/animations/hsin-relaxed-idle.vrma";
+
+/**
+ * GLTFLoader for Hsin's VRM that gets verified bytes first (lib/presence/
+ * avatar-bytes: the packaged gzip copy decompressed in the browser, or the
+ * original; checked complete before parsing) and then parses exactly as
+ * GLTFLoader.load would. Same plugins, same parse, same model.
+ */
+class VerifiedAvatarLoader extends GLTFLoader {
+  load(
+    url: string,
+    onLoad: (gltf: GLTF) => void,
+    _onProgress?: (event: ProgressEvent) => void,
+    onError?: (error: unknown) => void,
+  ): void {
+    this.manager.itemStart(url);
+    const fail = (error: unknown) => {
+      onError?.(error);
+      this.manager.itemError(url);
+      this.manager.itemEnd(url);
+    };
+    fetchAvatarBytes(url)
+      .then(({ buffer }) => {
+        const base = url.slice(0, url.lastIndexOf("/") + 1);
+        this.parse(
+          buffer,
+          base,
+          (gltf) => {
+            onLoad(gltf);
+            this.manager.itemEnd(url);
+          },
+          fail,
+        );
+      })
+      .catch(fail);
+  }
+}
 // Calibration/diagnostic surfaces are OFF by default, including in `next dev`.
 // Opt in explicitly with NEXT_PUBLIC_PRESENCE_DEBUG=1 for the full tooling, or
 // (localhost only) with ?presencePreview=1 for just the control panel — see
@@ -1054,7 +1091,7 @@ function HsinAvatar({
   );
   const neutralSolutionKey = useRef("");
   const neutralSolution = useRef(new Map<VRMHumanBoneName, THREE.Quaternion>());
-  const gltf = useLoader(GLTFLoader, AVATAR_URL, (loader) => {
+  const gltf = useLoader(VerifiedAvatarLoader, AVATAR_URL, (loader) => {
     loader.register((parser) => new VRMLoaderPlugin(parser));
   });
   const vrm = gltf.userData.vrm as VRM;
@@ -3786,10 +3823,10 @@ export function AvatarScene({
  * parses again. Only called after a renderer failure.
  */
 export function clearAvatarLoaderCache(): void {
-  useLoader.clear(GLTFLoader, AVATAR_URL);
+  useLoader.clear(VerifiedAvatarLoader, AVATAR_URL);
   useLoader.clear(GLTFLoader, RELAXED_IDLE_VRMA_URL);
 }
 
-useLoader.preload(GLTFLoader, AVATAR_URL, (loader) => {
+useLoader.preload(VerifiedAvatarLoader, AVATAR_URL, (loader) => {
   loader.register((parser) => new VRMLoaderPlugin(parser));
 });

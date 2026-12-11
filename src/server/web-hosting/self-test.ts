@@ -7,13 +7,13 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { NextRequest } from "next/server";
 import nextConfig from "../../../next.config";
 import * as avatarRoute from "@/app/avatar/[asset]/route";
 import { CONTENT_SECURITY_POLICY, PERMISSIONS_POLICY, SECURITY_HEADERS } from "./security-headers";
 import {
-  AVATAR_CACHE_CONTROL, AVATAR_SOURCE, acceptsGzip, avatarResponse, isLfsPointer, looksLikeGlb, versionOfFile, versionedAvatarName,
+  AVATAR_CACHE_CONTROL, AVATAR_SOURCE, acceptsGzip, avatarResponse, fileBody, isLfsPointer, looksLikeGlb, versionOfFile, versionedAvatarGzipName, versionedAvatarName,
 } from "./avatar";
 import { checkArtifact, checkCloudflared, checkEnv, checkStartup, checkUnit, parseEnvFile } from "./readiness";
 
@@ -106,30 +106,46 @@ export async function runWebHostingSelfTest(): Promise<Result[]> {
     name: versionedAvatarName(v), version: v, method: "GET", acceptEncoding: "gzip, br", ifNoneMatch: null, root: fake, ...over,
   });
   for (const [label, name] of [["wrong version", "hsin-0000000000000000.vrm"], ["traversal", "../../etc/passwd"],
-    ["original file name", "Hsin_FINAL_EXPORT_WORKING_FIXED.vrm"], ["other extension", `hsin-${v}.vrm.gz`]] as const) {
+    ["original file name", "Hsin_FINAL_EXPORT_WORKING_FIXED.vrm"], ["other extension", `hsin-${v}.glb`],
+    ["wrong-version gzip copy", "hsin-0000000000000000.vrm.gz"]] as const) {
     check(`avatar: ${label} is 404`, ask({ name }).status === 404);
   }
   check("avatar: unknown/invalid build version is 404", ask({ version: undefined }).status === 404 && ask({ version: "zz" }).status === 404);
+  check("avatar: gzip copy URL is 404 when not packaged (local dev)", ask({ name: versionedAvatarGzipName(v) }).status === 404);
   const rawRes = ask();
-  check("avatar: raw bytes when no compressed copy is packaged (local dev)",
+  check("avatar: .vrm is the original bytes with their length, never Content-Encoding",
     rawRes.status === 200 && !rawRes.headers.get("content-encoding") &&
+    rawRes.headers.get("content-length") === String(raw.length) && rawRes.headers.get("content-type") === "model/gltf-binary" &&
     Buffer.from(await rawRes.arrayBuffer()).equals(raw));
   mkdirSync(join(fake, "avatar-cache"));
-  writeFileSync(join(fake, "avatar-cache", `${versionedAvatarName(v)}.gz`), gzipSync(raw));
-  const gz = ask();
-  check("avatar: gzip copy with Content-Encoding: gzip when accepted",
-    gz.status === 200 && gz.headers.get("content-encoding") === "gzip" &&
-    gz.headers.get("content-type") === "model/gltf-binary" && gz.headers.get("vary") === "Accept-Encoding");
+  const packed = gzipSync(raw);
+  writeFileSync(join(fake, "avatar-cache", versionedAvatarGzipName(v)), packed);
+  const stillRaw = ask({ acceptEncoding: "gzip, deflate, br, zstd" });
+  check("avatar: .vrm stays the original bytes even when a gzip copy is packaged and gzip is accepted",
+    !stillRaw.headers.get("content-encoding") && Buffer.from(await stillRaw.arrayBuffer()).equals(raw));
+  const gz = ask({ name: versionedAvatarGzipName(v) });
+  check("avatar: .vrm.gz is the packaged copy as plain application/gzip bytes (no Content-Encoding)",
+    gz.status === 200 && !gz.headers.get("content-encoding") && gz.headers.get("content-type") === "application/gzip" &&
+    gz.headers.get("content-length") === String(packed.length) &&
+    gunzipSync(Buffer.from(await gz.clone().arrayBuffer())).equals(raw));
   check("avatar: private immutable caching (never a shared/edge cache), nosniff",
     gz.headers.get("cache-control") === AVATAR_CACHE_CONTROL && AVATAR_CACHE_CONTROL.startsWith("private,") &&
-    !/public|s-maxage/.test(AVATAR_CACHE_CONTROL) && gz.headers.get("x-content-type-options") === "nosniff");
-  check("avatar: raw when the client does not accept gzip", !ask({ acceptEncoding: "br" }).headers.get("content-encoding"));
+    !/public|s-maxage/.test(AVATAR_CACHE_CONTROL) && gz.headers.get("x-content-type-options") === "nosniff" &&
+    stillRaw.headers.get("cache-control") === AVATAR_CACHE_CONTROL);
   const tag = gz.headers.get("etag");
-  check("avatar: per-encoding strong ETags", tag === `"${v}-gz"` && ask({ acceptEncoding: null }).headers.get("etag") === `"${v}"`);
-  check("avatar: matching If-None-Match is 304 with no body", ask({ ifNoneMatch: tag }).status === 304 &&
-    ask({ ifNoneMatch: `W/${tag}` }).status === 304 && ask({ ifNoneMatch: `"${v}"` }).status === 200);
+  check("avatar: per-resource strong ETags", tag === `"${v}-gz"` && stillRaw.headers.get("etag") === `"${v}"`);
+  check("avatar: matching If-None-Match is 304 with no body", ask({ name: versionedAvatarGzipName(v), ifNoneMatch: tag }).status === 304 &&
+    ask({ ifNoneMatch: `W/"${v}"` }).status === 304 && ask({ ifNoneMatch: tag }).status === 200);
   const head = ask({ method: "HEAD" });
-  check("avatar: HEAD has headers and no body", head.status === 200 && head.body === null && !!head.headers.get("content-length"));
+  check("avatar: HEAD has headers and no body", head.status === 200 && head.body === null && head.headers.get("content-length") === String(raw.length));
+  {
+    const body = fileBody(join(fake, AVATAR_SOURCE));
+    const reader = body.getReader();
+    await reader.read();
+    let threw = false;
+    try { await reader.cancel(); await new Promise((r) => setTimeout(r, 20)); } catch { threw = true; }
+    check("avatar: a cancelled download stops reading without throwing (no 'Controller is already closed')", !threw);
+  }
 
   const saved = { h: process.env.LILITH_HOSTED, v: process.env.NEXT_PUBLIC_HSIN_AVATAR_VERSION };
   try {
