@@ -339,9 +339,9 @@ class StageTests(Base):
                    self.unstage),
             S.F4: (self.unselect, lambda: self.host.running(RB_WITNESS, OLD),
                    lambda: self.host.signer_running(RB_SIGNER, OLD), self.unstage),
-            S.F5: (self.host.stopped, self.unselect, lambda: self.host.running(RB_WITNESS, OLD),
+            S.F5: (lambda: self.host.stopped(), self.unselect, lambda: self.host.running(RB_WITNESS, OLD),
                    lambda: self.host.signer_running(RB_SIGNER, OLD), self.unstage),
-            S.F6: (self.host.signer_stopped, self.host.stopped, self.unselect,
+            S.F6: (lambda: self.host.signer_stopped(), lambda: self.host.stopped(), self.unselect,
                    lambda: self.host.running(RB_WITNESS, OLD), lambda: self.host.signer_running(RB_SIGNER, OLD),
                    self.unstage),
         }
@@ -650,7 +650,7 @@ class OperatorTests(Base):
         self.to("WITNESS_START")
         self.op.status(self.repo, self.work, "GATE")
         self.stop("WITNESS_ACCEPTANCE_REQUIRED", self.op.render, self.repo, self.work, "SIGNER_START")
-        self.stop("WITNESS_NOT_VERIFIED", self.op.render, self.repo, self.work, "ACCEPT_WITNESS")
+        self.stop("NO_WITNESS_VERIFY", self.op.render, self.repo, self.work, "ACCEPT_WITNESS")
 
     def test_incorrect_server_identity_stops_the_preflight(self):
         self.dev.wrong_host = True

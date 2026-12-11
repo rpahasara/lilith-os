@@ -616,7 +616,8 @@ class Operator(E22OP.Operator):
         judged, report = self.judge_status(raw, verdict.get("code"), self._new_release()[0])
         _need(judged not in NOT_JUDGED and report is not None, "STATUS_NOT_JUDGED:" + judged)
         pre = report["rollbackPhase"]
-        _need(pre in RB_BY_STEP[step][1], f"LATEST_STATUS_NOT_A_{step}_PRE_PHASE:{pre}")
+        _need(pre in RB_BY_STEP[step][1] and (step != "RB_UNSTAGE" or pre != F0 or bool(report["residue"])),
+              f"LATEST_STATUS_NOT_A_{step}_PRE_PHASE:{pre}")                      # F0 unstages residue only
         return report, verdict["statusSha256"], pre
 
     def _rollback_values(self, workdir: Path, step: str, pins: dict, new: str, manifest: str) -> dict:
