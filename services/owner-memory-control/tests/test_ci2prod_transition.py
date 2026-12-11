@@ -642,9 +642,15 @@ class OperatorTests(Base):
         self.stop("GO_NOT_CANONICAL", self.op._step, self.repo, self.work, "STAGE", forged)
         self.stop("EARLIER_STEP_NOT_REACHED:STAGE", self.op.render, self.repo, self.work, "SIGNER_STOP")
         self.stop("LATEST_STATUS_NOT_A_RB_UNSTAGE_PRE_PHASE", self.op.render, self.repo, self.work, "RB_UNSTAGE")
-        self.stop("GO_NOT_CANONICAL", self.op._rollback, self.repo, self.work, "RB_UNSTAGE", forged)
+        self.stop("LATEST_STATUS_NOT_A_RB_UNSTAGE_PRE_PHASE", self.op._rollback, self.repo, self.work, "RB_UNSTAGE",
+                  forged)
         self.assertEqual(self.dev.mutations, [])
         self.assertFalse((self.work / OP.M6.ATTEMPT_DIR).exists())
+        self.assertTrue(self.run_step("STAGE")["result"].startswith("CI2P_STAGE_REACHED"))
+        self.op.status(self.repo, self.work, "GATE")                      # F1: a rollback pre-phase, but no go
+        self.stop("GO_NOT_CANONICAL", self.op._rollback, self.repo, self.work, "RB_UNSTAGE", forged)
+        self.assertEqual(self.dev.mutations, ["ci2p-stage"])
+        self.assertEqual(os.listdir(self.work / OP.M6.ATTEMPT_DIR), ["ci2p-stage.json"])
 
     def test_the_signer_start_needs_the_owner_witness_acceptance(self):
         self.to("WITNESS_START")
