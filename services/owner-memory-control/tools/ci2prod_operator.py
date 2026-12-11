@@ -7,7 +7,7 @@ It is the OWNER_PROD P3 operator (`owner_prod_operator.py`, unchanged; `tests/ci
 difference) moved to the CI2 contract and the CI2-PROD stage tool: the same E-22 marker, record, go / acceptance
 machinery, unit commands (with their `sudo -n`) and order, including P3's two stop steps. The route is the owner's
 pinned SSH login to the production host from a local route file named by SHA-256 in every go, guarded by the host's
-name, machine id and the OWNER_PROD `deployment.json` bytes. New: per-record ledger preservation in every acceptance,
+name, its derived machine id and the OWNER_PROD `deployment.json` bytes. New: per-record ledger preservation in every acceptance,
 fail-closed preflight facts, and a rollback ladder (each step once, under its own owner go) with a read-only rollback
 verification. Nothing here reads a private key, changes a credential, or activates Cognitive Integrity.
 
@@ -80,7 +80,7 @@ TOOL_PINS = {
     FM2_CONTRACT: "fe2e5fb80f1a5706fca0e591f515b8af11fd191fe240ef58aa05adce2075b584",
     P3_CONTRACT: "f79a2cb86550203c8b180a922881937bd82645ddab8362fff1ed013a7f8a682b",
     CONTRACT: "864600e178e25a139bb94e023a95fa1be4e4b5652f905d8704b2dbb03d499f94",
-    STAGES: "9f041606f39b6678a15fb53ff6f25281723a3b0ab0c6f37c42f8343c8e67e3e0",
+    STAGES: "9229e062a15b69caa3ee67ce8158e1adb2382b8ceb5d53d78abc9a5e87735c66",
 }
 ALL_PINS = {**E23OP.ALL_PINS, **TOOL_PINS}
 # The CI2P stages run with the byte-unchanged installer V1, the E-19 / E-22 / E-23 contracts and stage tools (reused
@@ -338,10 +338,12 @@ class Operator(E22OP.Operator):
 
     def route_argv(self, command: str) -> list[str]:
         """One invocation on the production host: the pinned ssh login, whose `sudo -n` runs each reviewed command,
-        guarded by the host's name, its machine id and the OWNER_PROD `deployment.json` bytes (exit 97 otherwise)."""
+        guarded by the host's name, its derived machine id and the OWNER_PROD `deployment.json` bytes (exit 97
+        otherwise). The raw machine id is never read into the command or its output."""
         route = self.route()
         name, machine = S.PROD_HOST
-        guarded = (f'test "$(hostname)" = {name} && test "$(cat /etc/machine-id)" = {machine} && test '
+        guarded = (f'test "$(hostname)" = {name} && test "$(systemd-id128 machine-id --app-specific={S.HOST_APP_ID})"'
+                   f' = {machine} && test '
                    f'"$(sha256sum < {S.DEPLOYMENT} | cut -c1-64)" = {S.PROFILE_PINS[S.DEPLOYMENT]} || exit 97; '
                    f'{command}')
         remote = "/bin/bash -c " + shlex.quote(guarded)

@@ -61,6 +61,10 @@ PROFILE_FILES = {
     S.WITNESS_DROPINS + "/50-owner-prod.conf": b"[Service]\nEnvironment=LILITH_ENV=prod\n# synthetic\n",
 }
 BYTECODE = {relative: b"synthetic bytecode " + relative.encode() for relative in S.OLD_BYTECODE}
+# systemd-id128 machine-id --app-specific=<HOST_APP_ID> on a host whose /etc/machine-id is MACHINE (systemd 255).
+SYSTEMD_VECTOR = "37a6c0790faf4e669282f5c7ef41c974"
+# The stateful tables carry the columns of lilith_authority_dev/ledger.py (bound by PinTests); triggers are left out
+# so a test can play a writer that breaks them.
 LEDGER_SQL = """
 CREATE TABLE authority_meta_v1 (singleton INTEGER PRIMARY KEY, environment TEXT NOT NULL) STRICT;
 CREATE TABLE authority_journal_v1 (seq INTEGER PRIMARY KEY, op TEXT NOT NULL, payload BLOB NOT NULL) STRICT;
@@ -68,7 +72,11 @@ CREATE TRIGGER authority_journal_v1_append_only_update BEFORE UPDATE ON authorit
   BEGIN SELECT RAISE(ABORT, 'JOURNAL_APPEND_ONLY'); END;
 CREATE TRIGGER authority_journal_v1_append_only_delete BEFORE DELETE ON authority_journal_v1
   BEGIN SELECT RAISE(ABORT, 'JOURNAL_APPEND_ONLY'); END;
-CREATE TABLE authority_challenge_v2 (challenge_id TEXT PRIMARY KEY, state TEXT NOT NULL) STRICT;
+CREATE TABLE authority_challenge_v2 (challenge_id TEXT PRIMARY KEY, ledger_epoch TEXT NOT NULL, state TEXT NOT NULL,
+  evidence_id TEXT) STRICT;
+CREATE TABLE authority_evidence_use_v1 (evidence_id TEXT PRIMARY KEY, evidence_digest TEXT NOT NULL,
+  recovery_epoch BLOB NOT NULL, proposal_ref_id TEXT NOT NULL, state TEXT NOT NULL, admission_id TEXT,
+  revision_id TEXT, reconciliation_outcome TEXT) STRICT;
 """
 sha, done = FT.sha, FT.done
 
@@ -78,11 +86,17 @@ def make_ledger(path: Path) -> None:
     if path.exists():
         path.unlink()
     connection = sqlite3.connect(path)
+    connection.execute("PRAGMA journal_mode=WAL")                       # as production; at rest after close
     connection.executescript(LEDGER_SQL)
     connection.execute("INSERT INTO authority_meta_v1 VALUES (1, 'prod')")
     for seq, op in ((1, "GENESIS"), (2, "PREPARE"), (3, "CONSUME")):
         connection.execute("INSERT INTO authority_journal_v1 VALUES (?, ?, ?)", (seq, op, f"signed {seq}".encode()))
-    connection.execute("INSERT INTO authority_challenge_v2 VALUES ('c1', 'PREPARED')")
+    connection.execute("INSERT INTO authority_challenge_v2 VALUES ('c1', 'e1', 'PREPARED', NULL)")
+    connection.execute("INSERT INTO authority_challenge_v2 VALUES ('c0', 'e1', 'CONSUMED', 'v0')")
+    connection.execute("INSERT INTO authority_evidence_use_v1 VALUES ('v0', ?, x'0e', 'p0', 'CONSUMED', 'a0', 'r0', NULL)",
+                       ("d" * 64,))
+    connection.execute("INSERT INTO authority_evidence_use_v1 VALUES ('v1', ?, x'0e', 'p1', 'RESERVED', NULL, NULL, "
+                       "NULL)", ("c" * 64,))
     connection.commit()
     connection.close()
 
@@ -168,7 +182,7 @@ class Base(unittest.TestCase):
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.out = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         # Synthetic identities: the production pins are bound to the record by PinTests, never used against a host.
-        for name, value in (("PROD_HOST", (HOSTNAME, MACHINE)), ("ENDING_SIGNER_INCARNATION", ENDING_SIGNER),
+        for name, value in (("PROD_HOST", (HOSTNAME, SYSTEMD_VECTOR)), ("ENDING_SIGNER_INCARNATION", ENDING_SIGNER),
                             ("ENDING_WITNESS_INCARNATION", ENDING_WITNESS),
                             ("PROFILE_PINS", {path: sha(data) for path, data in PROFILE_FILES.items()}),
                             ("OLD_BYTECODE", {path: sha(data) for path, data in BYTECODE.items()})):
@@ -246,7 +260,8 @@ class StageTests(Base):
         self.assertEqual(report["residue"], [])
         self.assertTrue(report["profile"]["exact"])
         self.assertTrue(report["venvAvailable"])
-        self.assertEqual(sorted(report["ledger"]), ["authority_challenge_v2", "authority_journal_v1", "authority_meta_v1"])
+        self.assertEqual(sorted(report["ledger"]), ["authority_challenge_v2", "authority_evidence_use_v1",
+                                                    "authority_journal_v1", "authority_meta_v1"])
         self.assertEqual(report["signerCredentials"], ["owner-actor-signing-key"])
         self.assertIn("NEEDRESTART_CONTROL_CHANGED", report["installerStatus"]["failures"])
         self.assertIn("LISTING:" + I.AUTHORITY_CONFIG, report["installerStatus"]["failures"])
@@ -431,17 +446,147 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(S.ledger_preserved(baseline, None), ["LEDGER_UNREADABLE"])
         self.assertEqual(S.ledger_preserved(None, baseline), ["LEDGER_UNREADABLE"])
 
-    def test_the_ledger_is_read_from_a_private_copy_with_its_wal(self):
-        ledger_sql(self.path, "PRAGMA journal_mode=WAL")
+    def files(self):
+        return {p.name: sha(p.read_bytes()) for p in sorted(self.path.parent.iterdir())}
+
+    def test_an_at_rest_snapshot_adds_removes_and_changes_no_ledger_file(self):
+        before = self.files()
+        self.assertEqual(sorted(before), [self.path.name])                  # at rest: the database alone
+        facts = self.facts()
+        self.assertEqual(sorted(facts["authority_journal_v1"]), ["1", "2", "3"])
+        self.assertEqual(self.files(), before)
+
+    def test_a_live_wal_snapshot_is_one_commit_read_through_sqlite_and_changes_no_ledger_file(self):
         writer = sqlite3.connect(self.path)
+        self.addCleanup(writer.close)
         writer.execute("PRAGMA wal_autocheckpoint=0")
         writer.execute("INSERT INTO authority_journal_v1 VALUES (4, 'ISSUE', x'02')")
         writer.commit()                                                   # the record lives only in the WAL
-        before = {p.name: sha(p.read_bytes()) for p in self.path.parent.iterdir()}
+        before = {name: digest for name, digest in self.files().items() if not name.endswith("-shm")}
+        names = sorted(self.files())
         facts = self.facts()
         self.assertIn("4", facts["authority_journal_v1"])
-        self.assertEqual({p.name: sha(p.read_bytes()) for p in self.path.parent.iterdir()}, before)
-        writer.close()
+        self.assertEqual({name: d for name, d in self.files().items() if not name.endswith("-shm")}, before)
+        self.assertEqual(sorted(self.files()), names)                     # SHM: SQLite's reader locking only
+
+    def test_a_write_checkpoint_or_wal_between_the_at_rest_reads_is_unreadable(self):
+        held = []
+
+        def writes(*statements, keep_open=False):
+            def interfere():
+                writer = sqlite3.connect(self.path)
+                for statement in statements:
+                    writer.execute(statement)
+                writer.commit()
+                if keep_open:
+                    held.append(writer)
+                else:
+                    writer.close()                                        # closing checkpoints into the database
+            return interfere
+
+        cases = {
+            "write and checkpoint": writes("INSERT INTO authority_journal_v1 VALUES (4, 'ISSUE', x'03')"),
+            "checkpoint only": writes("PRAGMA wal_checkpoint(TRUNCATE)",
+                                      "INSERT INTO authority_journal_v1 VALUES (5, 'ISSUE', x'04')"),
+            "a WAL appears": writes("PRAGMA wal_autocheckpoint=0",
+                                    "INSERT INTO authority_journal_v1 VALUES (6, 'ISSUE', x'05')", keep_open=True),
+        }
+        for name, interfere in cases.items():
+            with self.subTest(name):
+                real, calls = S._rest, []
+
+                def rest(source, real=real, calls=calls, interfere=interfere):
+                    result = real(source)
+                    calls.append(1)
+                    if len(calls) == 1:
+                        interfere()
+                    return result
+
+                with mock.patch.object(S, "_rest", rest):
+                    self.assertIsNone(self.facts())
+                self.assertEqual(len(calls), 2)
+                while held:
+                    held.pop().close()
+                make_ledger(self.path)
+
+    def test_snapshots_under_a_concurrent_writer_and_checkpoints_are_single_commits_or_unreadable(self):
+        import threading
+
+        ledger_sql(self.path, "UPDATE authority_meta_v1 SET environment = 'n3'")
+        stop, failures = threading.Event(), []
+
+        def writer():
+            try:
+                seq = 3
+                while not stop.is_set() and seq < 400:
+                    connection = sqlite3.connect(self.path, timeout=10)
+                    connection.execute("PRAGMA wal_autocheckpoint=0")
+                    for burst in range(25):
+                        seq += 1
+                        with connection:                                  # one commit: record + its counter
+                            connection.execute("INSERT INTO authority_journal_v1 VALUES (?, 'ISSUE', x'06')", (seq,))
+                            connection.execute("UPDATE authority_meta_v1 SET environment = ?", (f"n{seq}",))
+                        if burst % 7 == 3:
+                            connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                        if burst % 11 == 5:
+                            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    connection.close()                                    # back to rest: the database alone
+            except Exception as exc:                                      # pragma: no cover - reported below
+                failures.append(exc)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        seen = 0
+        try:
+            while thread.is_alive():
+                facts = self.facts()
+                if facts is None:
+                    continue
+                seqs = sorted(int(key) for key in facts["authority_journal_v1"])
+                self.assertEqual(seqs, list(range(1, seqs[-1] + 1)))      # contiguous: no torn page set
+                counter = hashlib.sha256(repr((1, f"n{seqs[-1]}")).encode("utf-8")).hexdigest()
+                self.assertEqual(facts["authority_meta_v1"], {"1": counter})   # the same single commit
+                seen += 1
+        finally:
+            stop.set()
+            thread.join()
+        self.assertEqual(failures, [])
+        self.assertGreater(seen, 0)
+        self.assertIsNotNone(self.facts())                                # at rest again: readable
+
+    def test_signed_fields_of_stateful_records_are_immutable_and_only_trigger_moves_pass(self):
+        baseline = self.facts()
+        ledger_sql(self.path,
+                   "UPDATE authority_challenge_v2 SET state = 'CONSUMED', evidence_id = 'v1' WHERE challenge_id = 'c1'",
+                   "UPDATE authority_evidence_use_v1 SET state = 'CONSUMED', admission_id = 'a1', revision_id = 'r1' "
+                   "WHERE evidence_id = 'v1'",
+                   "UPDATE authority_evidence_use_v1 SET reconciliation_outcome = 'ABANDON' WHERE evidence_id = 'v0'")
+        self.assertEqual(S.ledger_preserved(baseline, self.facts()), [])  # exactly what the triggers allow
+        for statement, record in (
+                (f"UPDATE authority_evidence_use_v1 SET evidence_digest = '{'e' * 64}' WHERE evidence_id = 'v0'",
+                 "authority_evidence_use_v1:'v0'"),
+                ("UPDATE authority_evidence_use_v1 SET recovery_epoch = x'0f' WHERE evidence_id = 'v1'",
+                 "authority_evidence_use_v1:'v1'"),
+                ("UPDATE authority_evidence_use_v1 SET proposal_ref_id = 'px' WHERE evidence_id = 'v1'",
+                 "authority_evidence_use_v1:'v1'"),
+                ("UPDATE authority_evidence_use_v1 SET admission_id = 'ax' WHERE evidence_id = 'v0'",
+                 "authority_evidence_use_v1:'v0'"),
+                ("UPDATE authority_evidence_use_v1 SET state = 'ABANDONED' WHERE evidence_id = 'v0'",
+                 "authority_evidence_use_v1:'v0'"),
+                ("UPDATE authority_challenge_v2 SET ledger_epoch = 'e2' WHERE challenge_id = 'c1'",
+                 "authority_challenge_v2:'c1'"),
+                ("UPDATE authority_challenge_v2 SET evidence_id = 'vx' WHERE challenge_id = 'c0'",
+                 "authority_challenge_v2:'c0'"),
+                ("UPDATE authority_challenge_v2 SET state = 'FAILED' WHERE challenge_id = 'c0'",
+                 "authority_challenge_v2:'c0'"),
+                ("ALTER TABLE authority_evidence_use_v1 ADD COLUMN extra TEXT", "authority_evidence_use_v1:'v0'")):
+            with self.subTest(statement):
+                make_ledger(self.path)
+                baseline = self.facts()
+                ledger_sql(self.path, statement)
+                found = S.ledger_preserved(baseline, self.facts())
+                self.assertEqual(len(found), 1, statement)
+                self.assertIn(record, found[0])
 
     def test_no_ledger_is_unreadable(self):
         self.path.unlink()
@@ -842,8 +987,9 @@ class RouteTests(unittest.TestCase):
         remote = argv[-1]
         self.assertTrue(remote.startswith("/bin/bash -c "))
         for needle in (S.PROD_HOST[0], S.PROD_HOST[1], S.PROFILE_PINS[S.DEPLOYMENT], S.DEPLOYMENT, "exit 97",
-                       OP.SIGNER_STOP_COMMAND):
+                       OP.SIGNER_STOP_COMMAND, "systemd-id128 machine-id --app-specific=" + S.HOST_APP_ID):
             self.assertIn(needle, remote)
+        self.assertNotIn("/etc/machine-id", remote)                      # the raw id is never read into the route
         self.assertNotIn("systemd-run", remote)
         self.assertTrue(OP.SIGNER_STOP_COMMAND.startswith("sudo -n "))
 
@@ -880,14 +1026,15 @@ class TransformTests(unittest.TestCase):
 
 class PinTests(unittest.TestCase):
     def test_the_production_pins_are_the_recorded_observation(self):
-        self.assertEqual(S.PROD_HOST, ("vmi3753642", "137d87ccb5964cadab04887d7908c16b"))
+        self.assertEqual(S.PROD_HOST, ("vmi3753642", "f1d0941d066c4f19be82b3b03de8ad30"))
+        self.assertEqual(S.HOST_APP_ID, "c2dcc6919c7c4eac80d7417a3c1b7407")
         self.assertEqual((S.ENDING_SIGNER_INCARNATION, S.ENDING_WITNESS_INCARNATION),
                          (("3e0cbb975a59415e87c8590bb967c990", "694"), ("62e4fc6f5638443c9e8b97cb2e60a36e", "693")))
         self.assertEqual(S.PROFILE_PINS[S.DEPLOYMENT], "8dbb048c59b3c705ac2796d8888fa0dc3bfe6b16526786d06213c2faff0edf3d")
         self.assertEqual(len(S.OLD_BYTECODE), 13)
         record = " ".join((ROOT / "docs/architecture/cognitive-integrity-ci2-prod-transition.md").read_text(
             encoding="utf-8").split())
-        for value in (*S.PROD_HOST, *S.ENDING_SIGNER_INCARNATION, *S.ENDING_WITNESS_INCARNATION,
+        for value in (*S.PROD_HOST, S.HOST_APP_ID, *S.ENDING_SIGNER_INCARNATION, *S.ENDING_WITNESS_INCARNATION,
                       *S.PROFILE_PINS.values(), OLD, NEW, CI2.NEW_MANIFEST_SHA256,
                       CI2.NEW_RELEASE_ATTESTATION["archiveSha256"], S.MODE):
             self.assertIn(str(value), record)
@@ -921,11 +1068,48 @@ class PinTests(unittest.TestCase):
 
     def test_prod_host_binding_is_restored_and_keeps_the_as_built_manifest(self):
         saved = (I.DEV_HOSTNAME, I.DEV_MACHINE_ID)
-        with S.prod_host(types.SimpleNamespace()):
-            self.assertEqual((I.DEV_HOSTNAME, I.DEV_MACHINE_ID), S.PROD_HOST)
-            manifest = I.manifest_for("0" * 40, {})
-            self.assertEqual((manifest["expectedHost"], manifest["expectedMachineId"]), saved)
-        self.assertEqual((I.DEV_HOSTNAME, I.DEV_MACHINE_ID), saved)
+        with tempfile.TemporaryDirectory() as root:
+            system = types.SimpleNamespace(path=lambda absolute: Path(root) / absolute.lstrip("/"))
+            (Path(root) / "etc").mkdir()
+            for written, bound in ((MACHINE, MACHINE), ("f" * 32, "NOT-THE-PRODUCTION-HOST"),
+                                   ("not hex", "NOT-THE-PRODUCTION-HOST")):
+                (Path(root) / "etc/machine-id").write_text(written + "\n", encoding="ascii")
+                with self.subTest(written), mock.patch.object(S, "PROD_HOST", (HOSTNAME, SYSTEMD_VECTOR)):
+                    with S.prod_host(system):
+                        self.assertEqual((I.DEV_HOSTNAME, I.DEV_MACHINE_ID), (HOSTNAME, bound))
+                        manifest = I.manifest_for("0" * 40, {})
+                        self.assertEqual((manifest["expectedHost"], manifest["expectedMachineId"]), saved)
+                    self.assertEqual((I.DEV_HOSTNAME, I.DEV_MACHINE_ID), saved)
+            (Path(root) / "etc/machine-id").unlink()
+            with S.prod_host(system):
+                self.assertEqual(I.DEV_MACHINE_ID, "NOT-THE-PRODUCTION-HOST")
+
+    def test_the_machine_id_is_pinned_only_as_its_systemd_derivation(self):
+        self.assertEqual(S.host_id(MACHINE), SYSTEMD_VECTOR)               # equals systemd-id128 (recorded vector)
+        pin = S.PROD_HOST[1]
+        self.assertRegex(pin, r"\A[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\Z")   # a v4 application-specific id
+        for path in (TOOLS / "ci2prod_release_stages.py", TOOLS / "ci2prod_operator.py", Path(X.__file__),
+                     ROOT / "docs/architecture/cognitive-integrity-ci2-prod-transition.md"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("cat /etc/machine-id", text, path.name)
+
+    def test_the_stateful_rules_restate_the_ledger_triggers(self):
+        ledger = (ROOT / "services/authority-dev/lilith_authority_dev/ledger.py").read_text(encoding="utf-8")
+        terminal = dict(re.findall(r'^_TERMINAL_(\w+) = "\((.*)\)"$', ledger, re.M))
+        self.assertEqual(S.LEDGER_STATEFUL["authority_challenge_v2"]["terminal"],
+                         tuple(item.strip("'") for item in terminal["CHALLENGE"].split(",")))
+        self.assertEqual(S.LEDGER_STATEFUL["authority_evidence_use_v1"]["terminal"],
+                         tuple(item.strip("'") for item in terminal["USE"].split(",")))
+        flat = " ".join(ledger.split()).replace('" "', "")
+        synthetic = " ".join(LEDGER_SQL.split())
+        columns = r"(\w+) (?:TEXT|BLOB|INTEGER)\b"
+        for table, rule in S.LEDGER_STATEFUL.items():
+            create = re.search(rf"CREATE TABLE {table} \((.*?)\) STRICT", flat).group(1)
+            real = re.findall(columns, create)
+            for column in (*rule["until_terminal"], *rule["once"], *rule["always"]):
+                self.assertIn(column, real, (table, column))
+            self.assertEqual(re.findall(columns, re.search(rf"CREATE TABLE {table} \((.*?)\) STRICT",
+                                                           synthetic).group(1)), real, table)
 
     def test_bundled_modules_never_touch_sys_path(self):
         for name in ("ci2prod_release_stages",):
@@ -940,8 +1124,10 @@ class PinTests(unittest.TestCase):
     def test_the_stage_tool_never_starts_stops_reloads_or_reads_a_credential(self):
         source = (TOOLS / "ci2prod_release_stages.py").read_text(encoding="utf-8")
         for needle in ("\"start\"", "\"stop\"", "\"restart\"", "\"enable\"", "daemon-reload", "systemd-tmpfiles",
-                       "systemd-creds", "subprocess", "open(", "write_bytes", "write_text"):
+                       "systemd-creds", "subprocess", "write_bytes", "write_text", "deserialize(data"):
             self.assertNotIn(needle, source, needle)
+        # Its only own file open is the read-only ledger snapshot.
+        self.assertEqual(re.findall(r"\bopen\([^)]*\)", source), ['open(source, "rb")'])
 
     def test_no_route_value_in_the_tools_or_the_record(self):
         for path in (TOOLS / "ci2prod_release_stages.py", TOOLS / "ci2prod_operator.py", HERE / "ci2prod_transform.py",

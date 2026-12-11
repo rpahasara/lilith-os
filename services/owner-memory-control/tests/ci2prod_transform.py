@@ -9,17 +9,19 @@ means reviewing this table (the P3 F-phase ladder, stop steps, markers, goes and
 The blocks are the owner's production transition requirements (GO 2026-12-11) and nothing else:
 - the releases: the CI2 contract (`ci2_signer_upgrade`, OLD 88a1168 -> NEW 0e37418, 2 changed members, the attested
   build be58a697 reused unchanged) under its own production mode name;
-- the production host: the installer V1's host checks bound to the production hostname and machine id for the call
-  (a release manifest keeps the identity its attested build names), the OWNER_PROD profile (`deployment.json` and the
+- the production host: the installer V1's host checks bound to the production hostname and machine id for the call,
+  the machine id pinned only as its systemd application-specific derivation (never the raw id, which systemd treats
+  as confidential) (a release manifest keeps the identity its attested build names), the OWNER_PROD profile (`deployment.json` and the
   three unit drop-ins) pinned byte-exact in every status and in the route guard, the running signer and witness
   incarnations pinned as the ones this transition ends, the production foreign units, and the three production facts
   the DEV-built installer V1 reads differently, each allowed only exactly (the needrestart drop-in absent, the
   `deployment.json` name beside the installer's, OLD's pinned bytecode);
 - the route: the owner's pinned SSH login (local route file named by SHA-256 in every go), with the reviewed
-  `sudo -n` commands unchanged, guarded by hostname, machine id and the `deployment.json` bytes;
+  `sudo -n` commands unchanged, guarded by hostname, the derived machine id and the `deployment.json` bytes;
 - fail-closed preflight facts: the venv prerequisite of the stage, a readable authority ledger, the profile;
-- ledger preservation: per-record digests of a private copy of the authority ledger; every record of the preflight
-  baseline must still be present (byte-equal where the ledger itself makes it immutable) after every step;
+- ledger preservation: per-record digests of one consistent in-memory snapshot of the authority ledger; every record
+  of the preflight baseline must still be present, byte-equal except the columns the ledger's own update triggers let
+  move, after every step;
 - a failed unit (no process, sockets down) counts as stopped for the selector, never as running;
 - rollback: two new stage forms (`ci2p-unselect`, `ci2p-unstage`, which also clears the residue of an interrupted
   stage or select) and six operator rollback steps, each once under its own owner go from an exact pre-phase, back
@@ -40,9 +42,12 @@ _PROD_CONSTANTS = r'''# The incarnations this transition ends: the OWNER_PROD si
 # upgrade restarting services) changes them: the preflight STOPs and these pins move only by a reviewed change.
 ENDING_SIGNER_INCARNATION = ("3e0cbb975a59415e87c8590bb967c990", "694")
 ENDING_WITNESS_INCARNATION = ("62e4fc6f5638443c9e8b97cb2e60a36e", "693")
-# The production host (hostname, machine id): it replaces the retired DEV VM's in the installer V1 for the call, and
-# only it is accepted.
-PROD_HOST = ("vmi3753642", "137d87ccb5964cadab04887d7908c16b")
+# The production host: its hostname and its machine id as the systemd application-specific id for HOST_APP_ID
+# (`systemd-id128 machine-id --app-specific=HOST_APP_ID`: HMAC-SHA256 keyed by the machine id, made a v4 UUID). The
+# raw machine id is confidential (machine-id(5)) and is never pinned or printed here; it is read on the host, derived,
+# and only an exact match binds the installer V1's host checks to it for the call.
+HOST_APP_ID = "c2dcc6919c7c4eac80d7417a3c1b7407"
+PROD_HOST = ("vmi3753642", "f1d0941d066c4f19be82b3b03de8ad30")
 # The OWNER_PROD profile, byte-exact: `deployment.json` ({"environment":"prod","profile":"OWNER_PROD",...}) and the
 # unit drop-ins that put both units in it (LILITH_ENV=prod; the signer after the witness). Never written here.
 DEPLOYMENT = I.AUTHORITY_CONFIG + "/deployment.json"
@@ -86,9 +91,18 @@ OLD_BYTECODE = {
     "lilith_owner_memory/__pycache__/rotation_contracts.cpython-312.pyc":
         "c4dbcdf3d37fb3778a5d021731cbfc9072dc5ba24d34113ff424c36cd2bc48b0",
 }
-# Ledger tables whose rows move forward in place (a challenge or an evidence use reaching a terminal state): their
-# records must stay present; every other table's records must stay byte-equal (the ledger's own triggers say so).
-LEDGER_STATEFUL = ("authority_challenge_v2", "authority_evidence_use_v1")
+# Ledger tables whose rows move forward in place, with the columns each table's update trigger lets move
+# (`lilith_authority_dev/ledger.py`, unchanged): "until_terminal" only while the baseline state is not terminal,
+# "once" only from NULL (and while not terminal), "always" at any time. Every other column (identifiers, epochs,
+# signed evidence digests, recovery epochs, proposal references) and every other table's record stays byte-equal.
+LEDGER_STATEFUL = {
+    "authority_challenge_v2": {
+        "terminal": ("CONSUMED", "EXPIRED", "CANCELLED", "FAILED", "VOIDED_BY_RECOVERY"),
+        "until_terminal": ("state",), "once": ("evidence_id",), "always": ()},
+    "authority_evidence_use_v1": {
+        "terminal": ("CONSUMED", "ABANDONED", "QUARANTINED_BY_RECOVERY"),
+        "until_terminal": ("state", "admission_id", "revision_id"), "once": (), "always": ("reconciliation_outcome",)},
+}
 _TABLE = re.compile(r"[a-z][a-z0-9_]{0,62}\Z")
 '''
 
@@ -223,35 +237,107 @@ def venv_available() -> bool:
     return importlib.util.find_spec("ensurepip") is not None and importlib.util.find_spec("venv") is not None
 
 
-def ledger_facts(system: I.System) -> dict[str, dict[str, str]] | None:
-    """Per-record SHA-256 of every authority ledger table, keyed by primary key. Read-only on the ledger: the
-    database and its WAL / SHM files are copied into a private temporary directory, read there and removed."""
+def ledger_facts(system: I.System) -> dict[str, dict[str, Any]] | None:
+    """Every authority ledger record, keyed by primary key, from one consistent snapshot, or None (fail-closed).
+    Read-only on the ledger, which is never opened for writing and never copied to disk:
+    - At rest (the database alone, no WAL: the signer holds no connection), the database bytes are read twice with
+      their inode, size and modification time; the snapshot is used only when both reads are identical and no WAL
+      or SHM appeared, and it is read from memory. A concurrent write or checkpoint changes the bytes: None.
+    - With a live WAL (both -wal and -shm present), the approved P5 mechanism: a `mode=ro` connection and SQLite's
+      online backup API into memory, one read transaction, so SQLite itself guarantees the snapshot is one commit.
+      The reader takes part in the shared-memory locking like any reader; no file is added or removed (else None).
+    - Any other shape (only one of -wal / -shm, a symlink): None."""
     source = system.path(I.AUTHORITY_LEDGER)
-    if source.is_symlink() or not source.is_file():
+    wal, shm = Path(f"{source}-wal"), Path(f"{source}-shm")
+    if source.is_symlink() or not source.is_file() or wal.is_symlink() or shm.is_symlink():
         return None
-    with tempfile.TemporaryDirectory(prefix="ci2prod-ledger-") as scratch:
-        copy = Path(scratch) / "ledger.db"
-        for suffix in ("", "-wal", "-shm"):
-            part = Path(f"{source}{suffix}")
-            if part.is_file() and not part.is_symlink():
-                shutil.copyfile(part, f"{copy}{suffix}")
-        connection = sqlite3.connect(copy)
-        try:
-            tables = [row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
-            _need(all(_TABLE.fullmatch(table) for table in tables), "CI2P_LEDGER_TABLE_NAME")
-            facts = {table: {repr(row[0]): hashlib.sha256(repr(row).encode("utf-8")).hexdigest()
-                             for row in connection.execute(f'SELECT * FROM "{table}"')} for table in tables}
-        except sqlite3.Error:
-            facts = None
-        finally:
-            connection.close()
+    listing = sorted(os.listdir(source.parent))
+    memory = sqlite3.connect(":memory:")
+    try:
+        if not os.path.lexists(wal) and not os.path.lexists(shm):
+            first, data = _rest(source)
+            again, check = _rest(source)
+            if first != again or data != check or os.path.lexists(wal) or os.path.lexists(shm):
+                return None
+            image = bytearray(data)
+            if image[18:20] == b"\x02\x02":                      # WAL mode: the in-memory image reads as rollback mode
+                image[18:20] = b"\x01\x01"
+            memory.deserialize(bytes(image))
+        elif wal.is_file() and shm.is_file():
+            live = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True, timeout=5.0)
+            try:
+                live.backup(memory)
+            finally:
+                live.close()
+        else:
+            return None
+        if sorted(os.listdir(source.parent)) != listing:
+            return None
+        return _records(memory)
+    except (sqlite3.Error, OSError, I.InstallError):
+        return None
+    finally:
+        memory.close()
+
+
+def _rest(source: Path) -> tuple[tuple[int, int, int], bytes]:
+    with open(source, "rb") as handle:
+        before = os.fstat(handle.fileno())
+        data = handle.read()
+        after = os.fstat(handle.fileno())
+    _need((before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
+          and len(data) == after.st_size, "CI2P_LEDGER_CHANGED_WHILE_READ")
+    return (after.st_ino, after.st_size, after.st_mtime_ns), data
+
+
+def _records(connection: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Per record: the SHA-256 of the whole row; for the stateful tables also each column's SHA-256 and the state."""
+    _need(connection.execute("PRAGMA quick_check").fetchone()[0] == "ok", "CI2P_LEDGER_SNAPSHOT_NOT_OK")
+    tables = [row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+    _need(all(_TABLE.fullmatch(table) for table in tables), "CI2P_LEDGER_TABLE_NAME")
+    facts: dict[str, dict[str, Any]] = {}
+    for table in tables:
+        cursor = connection.execute(f'SELECT * FROM "{table}"')
+        columns = [column[0] for column in cursor.description]
+        rows = {}
+        for row in cursor:
+            whole = hashlib.sha256(repr(row).encode("utf-8")).hexdigest()
+            if table in LEDGER_STATEFUL:
+                values = dict(zip(columns, row))
+                rows[repr(row[0])] = {"row": whole, "state": values.get("state"),
+                                      "fields": {column: None if value is None else
+                                                 hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
+                                                 for column, value in values.items()}}
+            else:
+                rows[repr(row[0])] = whole
+        facts[table] = rows
     return facts
 
 
+def _stateful_kept(table: str, then: Mapping[str, Any], now: Any) -> bool:
+    """The ledger's own update triggers, restated: a stateful record may change only the columns its table lets
+    move, and only while it is not terminal; every other column, signed digests included, stays byte-equal."""
+    if not isinstance(now, Mapping) or set(now.get("fields", {})) != set(then["fields"]):
+        return False
+    rule = LEDGER_STATEFUL[table]
+    terminal = then["state"] in rule["terminal"]
+    for column, digest in then["fields"].items():
+        later = now["fields"][column]
+        if column in rule["always"]:
+            continue
+        if column in rule["once"] and digest is None and not terminal:
+            continue
+        if column in rule["until_terminal"] and not terminal:
+            continue
+        if later != digest:
+            return False
+    return True
+
+
 def ledger_preserved(baseline: Mapping[str, Any] | None, current: Mapping[str, Any] | None) -> list[str]:
-    """`[]` only when every record of `baseline` is still in `current` (byte-equal outside `LEDGER_STATEFUL`).
-    New records are legitimate and never judged."""
+    """`[]` only when every record of `baseline` is still in `current`: byte-equal, or for a stateful record changed
+    only as its table's triggers allow (`_stateful_kept`). New records are legitimate and never judged."""
     if not baseline or not current:
         return ["LEDGER_UNREADABLE"]
     lost = []
@@ -260,22 +346,48 @@ def ledger_preserved(baseline: Mapping[str, Any] | None, current: Mapping[str, A
         if now is None:
             lost.append("TABLE:" + table)
             continue
-        lost += [f"{table}:{key}" for key, digest in sorted(rows.items())
-                 if key not in now or (table not in LEDGER_STATEFUL and now[key] != digest)]
+        for key, then in sorted(rows.items()):
+            if key not in now:
+                lost.append(f"{table}:{key}")
+            elif table in LEDGER_STATEFUL and isinstance(then, Mapping):
+                if not _stateful_kept(table, then, now[key]):
+                    lost.append(f"{table}:{key}")
+            elif now[key] != then:
+                lost.append(f"{table}:{key}")
     return ["LEDGER_RECORD_NOT_PRESERVED:" + ",".join(lost[:6])] if lost else []
+
+
+def host_id(machine_id: str) -> str:
+    """systemd's application-specific machine id (sd_id128_get_machine_app_specific) for HOST_APP_ID."""
+    digest = bytearray(hmac.new(bytes.fromhex(machine_id), bytes.fromhex(HOST_APP_ID), hashlib.sha256).digest()[:16])
+    digest[6], digest[8] = (digest[6] & 0x0F) | 0x40, (digest[8] & 0x3F) | 0x80
+    return digest.hex()
+
+
+def _bound_machine_id(system: I.System) -> str:
+    """This host's machine id when its derivation is the production pin; otherwise a value no machine id equals, so
+    the installer V1's own host check refuses (NOT_DEV_HOST)."""
+    try:
+        machine_id = system.path("/etc/machine-id").read_text(encoding="ascii").strip()
+        if re.fullmatch(r"[0-9a-f]{32}", machine_id) and hmac.compare_digest(host_id(machine_id), PROD_HOST[1]):
+            return machine_id
+    except (OSError, ValueError):
+        pass
+    return "NOT-THE-PRODUCTION-HOST"
 
 
 @contextlib.contextmanager
 def prod_host(system: I.System) -> Iterator[None]:
     """The installer V1 bound to the production host for the call: its host checks take the production hostname
-    and machine id. A release manifest keeps the identity its attested build names (as built), so the archive check
-    compares the archive with exactly that manifest."""
+    and this host's machine id only when that id derives to the production pin. A release manifest keeps the
+    identity its attested build names (as built), so the archive check compares the archive with exactly that
+    manifest."""
     saved, manifest_for = (I.DEV_HOSTNAME, I.DEV_MACHINE_ID), I.manifest_for
 
     def as_built(sha, payloads):
         return {**manifest_for(sha, payloads), "expectedHost": saved[0], "expectedMachineId": saved[1]}
 
-    I.DEV_HOSTNAME, I.DEV_MACHINE_ID = PROD_HOST
+    I.DEV_HOSTNAME, I.DEV_MACHINE_ID = PROD_HOST[0], _bound_machine_id(system)
     I.manifest_for = as_built
     try:
         yield
@@ -294,8 +406,8 @@ def _forms(argv: list[str], system: I.System) -> int:
 '''
 
 STAGES_BLOCKS = (
-    ("import hashlib\nimport json\n", "import hashlib\nimport importlib.util\nimport json\n"),
-    ("import shutil\nimport sys\n", "import shutil\nimport sqlite3\nimport sys\nimport tempfile\n"),
+    ("import hashlib\nimport json\n", "import hashlib\nimport hmac\nimport importlib.util\nimport json\n"),
+    ("import shutil\nimport sys\n", "import shutil\nimport sqlite3\nimport sys\n"),
     ("MODE = CI2P.MODE\n",
      "MODE = \"UPGRADE_CI2_CAREER_CORRECTION_OWNER_PROD\"           # the CI2 contract's releases, on the production host\n"),
     ("# The incarnations this transition ends: the FM-2 owner-accepted replacements (record\n"
@@ -438,10 +550,12 @@ _ROUTE_METHODS = r'''    # -----------------------------------------------------
 
     def route_argv(self, command: str) -> list[str]:
         """One invocation on the production host: the pinned ssh login, whose `sudo -n` runs each reviewed command,
-        guarded by the host's name, its machine id and the OWNER_PROD `deployment.json` bytes (exit 97 otherwise)."""
+        guarded by the host's name, its derived machine id and the OWNER_PROD `deployment.json` bytes (exit 97
+        otherwise). The raw machine id is never read into the command or its output."""
         route = self.route()
         name, machine = S.PROD_HOST
-        guarded = (f'test "$(hostname)" = {name} && test "$(cat /etc/machine-id)" = {machine} && test '
+        guarded = (f'test "$(hostname)" = {name} && test "$(systemd-id128 machine-id --app-specific={S.HOST_APP_ID})"'
+                   f' = {machine} && test '
                    f'"$(sha256sum < {S.DEPLOYMENT} | cut -c1-64)" = {S.PROFILE_PINS[S.DEPLOYMENT]} || exit 97; '
                    f'{command}')
         remote = "/bin/bash -c " + shlex.quote(guarded)

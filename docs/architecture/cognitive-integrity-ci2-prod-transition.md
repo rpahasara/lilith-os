@@ -43,7 +43,8 @@ Each step re-checks the release pins and the tool pins.
 
 | Fact | Pin |
 | --- | --- |
-| Host (hostname, machine id) | `vmi3753642`, `137d87ccb5964cadab04887d7908c16b` |
+| Host name | `vmi3753642` |
+| Host machine id, as its systemd application-specific id for `c2dcc6919c7c4eac80d7417a3c1b7407` (§3.1) | `f1d0941d066c4f19be82b3b03de8ad30` |
 | `/etc/lilith-authority-dev/deployment.json` | `8dbb048c59b3c705ac2796d8888fa0dc3bfe6b16526786d06213c2faff0edf3d` (`{"environment":"prod","profile":"OWNER_PROD","schemaVersion":1}`) |
 | `lilith-authority-dev.service.d/50-owner-prod.conf` | `31e98523d447e39ab5b24937e72db6db7db1e8feeaae8239ef5bfe5be9252e48` |
 | `lilith-authority-dev.service.d/60-after-witness.conf` | `7fcfd4959090937388d55f4dc7233b4aa0d033dbbf4c4adc9904d5a61fbd0629` |
@@ -61,6 +62,32 @@ found exactly three facts that the DEV-built installer reads differently. The to
   and left in place, so a rollback returns to exactly the tree that runs now.
 
 The authority ledger holds 6 tables (journal 11 records, epoch 1, challenge 2, evidence 2, evidence use 2, meta 1).
+At rest it is the database file alone (no `-wal` / `-shm`: the signer holds no open connection); its last write was
+2026-11-14.
+
+### 3.1 The machine id is pinned only as a derived identifier
+
+systemd treats `/etc/machine-id` as confidential and asks that anything exposed be an application-specific
+derivation. The tools therefore pin only `systemd-id128 machine-id --app-specific=c2dcc6919c7c4eac80d7417a3c1b7407`:
+HMAC-SHA256 keyed by the machine id over that application id, formatted as a v4 UUID, which cannot be reversed or
+correlated with other uses of the machine id.
+- **Route guard.** The guard runs that command on the host and compares the result, before any command. The raw id
+  never enters the command line or the output.
+- **Stage tool.** The stage tool reads the machine id on the host, derives it the same way, and binds the installer
+  V1's own host check to it only on an exact match. Otherwise the installer refuses `NOT_DEV_HOST`.
+- **Verification.** The derivation was checked against `systemd-id128` on the production host (read-only), and on a
+  synthetic id, which is the test vector.
+
+The hostname, the `deployment.json` bytes, the unit drop-ins, the SSH host-key pin and every fail-closed identity
+check are unchanged.
+
+**Earlier exposure.** The raw production machine id was committed in this branch's first commits:
+- commits `b0370a1` through `afcdce7` (pull request #488, public from 2026-12-11);
+- in `tools/ci2prod_release_stages.py`, `tests/ci2prod_transform.py`, `tests/test_ci2prod_transition.py` and this
+  record.
+
+It was removed by the independent review's finding 1. History is not rewritten, and the production machine id is not
+rotated. Either would need a separate owner decision; rotating it would also change the derived pin.
 
 ## 4. What the tools do
 
@@ -106,11 +133,25 @@ How each step runs:
 - `verify` judges every replacement against the preflight baseline. The baseline covers K-WIT and K-PAN metadata,
   the Privacy anchor chain, foreign unit incarnations, the profile, and every ledger record.
 
-**Ledger preservation.** Each status reads per-record SHA-256s of the authority ledger from a private copy. The
-database and its WAL / SHM files are copied to a root-only temporary directory, read there, and removed. The ledger
-itself is never opened. A replacement or a rollback is verified only when every record of the preflight baseline is
-still present. Records must stay byte-equal, except in the two tables whose rows move forward in place (challenge,
-evidence use). New records written by the new signer are legitimate and are kept.
+**Ledger preservation.** Each status reads per-record SHA-256s of the authority ledger from one consistent snapshot
+held in memory. The ledger is never opened for writing and never copied to disk:
+- **At rest** (the database alone, the usual production state): the database bytes are read twice, each read with
+  its inode, size and modification time. The snapshot is used only when both reads are identical and no `-wal` or
+  `-shm` appeared. A concurrent write or checkpoint changes the bytes and makes the status `LEDGER_UNREADABLE`.
+- **With a live WAL:** the approved P5 mechanism (`a4_backup.py`): a `mode=ro` connection and SQLite's online backup
+  API into memory. That is one read transaction, so SQLite guarantees the snapshot is a single commit.
+- **Any other shape** (one of the two files only, a symlink, an added file) is unreadable. A snapshot must also pass
+  `PRAGMA quick_check`.
+
+A replacement or a rollback is verified only when every record of the preflight baseline is still present:
+- Records stay byte-equal, except where the ledger's own update triggers let a column move. That covers the
+  challenge state until terminal, and the challenge's evidence id once from NULL. For an evidence use it covers the
+  state, admission id and revision id until terminal, and the reconciliation outcome.
+- Every other column stays byte-equal: identifiers, epochs, signed evidence digests, recovery epochs and proposal
+  references. So does every column of a terminal record.
+- A changed column set is a loss.
+
+New records written by the new signer are legitimate and are kept.
 
 **Failed units.** A unit whose start failed, with no main process and every socket down, is FAILED. It counts as
 stopped for the selector. A unit in between states (for example deactivating) remains a STOP for every step.
@@ -214,7 +255,9 @@ The stage tool runs for real on the E-23 fake-systemd root. Every operator BOOT 
 | Restart failure | the witness or signer start fails (FAILED): rollback through unselect, restarts on OLD, unstage; verified |
 | Interrupted execution | the operator is interrupted after a select, and after a rollback unselect: the ladder blocks (`ATTEMPT_ALREADY_CONSUMED`, `STEP_INVALID`), and the rollback proceeds from the observed phase |
 | Successful rollback | from every phase F1–F6 (stage level), and the full operator rollback from F6 with verification |
-| Preservation of signed authority records | the full ladder and every rollback write no ledger, custody, credential, anchor or profile byte; a record written by the NEW signer survives rollback; a lost or changed signed record is never verified or accepted; the WAL copy is read without changing the ledger files |
+| Preservation of signed authority records | the full ladder and every rollback write no ledger, custody, credential, anchor or profile byte; a record written by the NEW signer survives rollback; a lost or changed signed record is never verified or accepted; an immutable column of a stateful record (evidence digest, recovery epoch, proposal reference, ledger epoch, a set evidence id, any column of a terminal record) changed is a loss, the trigger-allowed moves are not; the rules are bound to `ledger.py`'s terminal sets and columns |
+| Consistent ledger observation | at rest and with a live WAL the snapshot adds, removes and changes no ledger file; a write, a checkpoint or a WAL appearing between the two at-rest reads is unreadable; snapshots taken while a concurrent writer commits and checkpoints (passive and truncating) are each a single commit, or unreadable, never torn |
+| Host identifier confidentiality | the machine id derivation equals `systemd-id128` (recorded vector); the stage tool binds only an exact derivation (a wrong, malformed or missing id: `NOT_DEV_HOST`); the route reads no raw id |
 
 `TransformTests` prove the tools are the P3 tools moved by exactly the transform. `PinTests` bind every production
 pin to this record, and assert:
@@ -242,13 +285,17 @@ pin to this record, and assert:
    - `python3-setuptools-whl` 68.1.2-2ubuntu1.2.
 
    The packages are verified by the SHA-256 of the signed index.
-4. **Ledger copy.** The ledger is copied while the signer is idle. A copy torn by a concurrent write is unreadable,
-   which is a fail-closed `LEDGER_UNREADABLE`, never a false pass. The copy is root-only and removed at once.
+4. **Ledger snapshot.** On production the ledger rests as one file, so a status taken while the signer happens to
+   write is `LEDGER_UNREADABLE` (fail-closed) and is simply taken again. The rare race in which the signer's last
+   connection closes exactly while a live-WAL snapshot opens could leave the empty `-wal` / `-shm` files that any
+   SQLite reader may create. The snapshot then reports unreadable (its listing check) and the files are harmless to
+   SQLite. A reader with a live WAL also takes part in SQLite's shared-memory locking, like the signer's own reads.
 5. **No rollback after F7.** After `retire` (F7), OLD is gone and returning needs a new transition. Retire only
    after both acceptances and the CI-2 acceptance, by the owner's separate go.
 6. **Credentials are reloaded, not moved.** The tools never read, move or change a credential, key or the owner's
    offline material. systemd reloads the same custodied blobs (K-WIT, K-PAN, K-ACT) at each start.
-7. **Host identifiers in the public repository.** The production hostname and machine id are recorded here, as the
-   DEV container's were. The route values (address, login, key paths) are not.
+7. **Host identifiers in the public repository.** The production hostname and the derived machine id are recorded
+   here. The raw machine id is not, apart from the earlier exposure recorded in §3.1. The route values (address,
+   login, key paths) are not recorded.
 8. **Protocol behaviour.** The replacement signer's career-correction protocol is verified by owner acceptance and
    the CI-2 steps, not by this tool.
