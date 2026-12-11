@@ -29,7 +29,7 @@ _PATTERNS = {
     "confidence": r"how (confident|sure|certain)|are you (sure|certain|confident)|confidence|how (reliable|accurate)",
     "source": r"where (did|does|do) .{0,40}(come from|learn|hear|get|find)|how do you know|what('?s| is) (the|your) source|"
               r"\bsources?\b|provenance|evidence|who (said|told)|based on\b|what makes you (say|think)|why do you think",
-    "history": r"\bhistory\b|(has|did|was|have) .{0,30}(chang|correct|updat|revis)|used to|originally|previously|"
+    "history": r"\bhistory\b|\b(was|is|has|were|are|have) (it|that|this|they|he|she) always\b|always been|(has|did|was|have) .{0,30}(chang|correct|updat|revis)|used to|originally|previously|"
                r"before (that|this)|earlier|what did .{0,30}(message|email|mail|letter) say",
     "correction": r"correct(ed|ion)?\b|confirm(ed|ation)?\b|did i (say|confirm|tell|correct)|who confirmed",
     "verification": r"\bverif(y|ied|ication)\b|is (that|it|this) (true|real|accurate|right|correct)|fact[- ]check",
@@ -39,9 +39,11 @@ _COMPILED = {k: re.compile(v, re.IGNORECASE) for k, v in _PATTERNS.items()}
 
 
 def knowledge_intent(message: str) -> List[str]:
-    """The provenance kinds a message asks about, in KINDS order; empty when it asks about none."""
+    """The provenance kinds a message asks about, in KINDS order; empty when it asks about none. Research wording
+    ("online", "news") only qualifies a provenance question; on its own it is not one."""
     text = message or ""
-    return [k for k in KINDS if _COMPILED[k].search(text)]
+    kinds = [k for k in KINDS if _COMPILED[k].search(text)]
+    return kinds if any(k != "external" for k in kinds) else []
 
 
 _CATEGORY = {
