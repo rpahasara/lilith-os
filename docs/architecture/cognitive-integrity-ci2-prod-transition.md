@@ -189,7 +189,9 @@ The plan uses the existing approved implementation; nothing is scheduled by this
 02:15–02:45, 05:45–07:15 and 16:15–16:45 UTC apply. 05:45–07:15 also covers the daily unattended-upgrade run.
 
 0. **Preparation, separately authorized:**
-   - P5 pre-change backup (`a4_backup.py backup --pre-change ci`), then its verification.
+   - P5 pre-change backup (`a4_backup.py backup --pre-change ci`), then its verification. P5 covers the Core API
+     database and the learning ledger only, **not** the authority ledger, witness, Privacy anchor or authority
+     configuration. Their protection is listed below and is confirmed separately before CI-1.
    - C1–C8 baseline.
    - The venv prerequisite (§7.3).
    - Transfer of the archive and builder stamp to `/root/lilith-ci2prod-transfer`, verified there against
@@ -207,6 +209,18 @@ The plan uses the existing approved implementation; nothing is scheduled by this
 6. `start-signer` (F5 -> F6), then `verify SIGNER`, then the owner's verbatim signer acceptance.
 7. C1–C8 after the transition. `retire` (F6 -> F7) is a later, separate go. While OLD is kept, every phase before
    F7 has a rollback.
+
+**Authority recovery protection (read-only confirmation, 2026-12-11).** Two existing copies cover the authority
+state, and P5 is neither of them:
+- **On-host copy.** The byte copy taken at the 2026-11-14 WAL conversion (root-only, on the production host) is
+  logically equal, table by table, to the live ledger. It was compared from in-memory snapshots, and the ledger has
+  not been written since.
+- **Off-server archives.** The owner-held encrypted archives of the 2026-11-14 migration cover the ledger (journal
+  sequence 11), the witness, the Privacy anchor chain and `/etc/lilith-authority-*`. None of these has changed since.
+  Their contents can be checked only with the owner's key, which these tools never touch.
+
+The on-host copy is not independent of the host. A fresh encrypted copy of the authority state before CI-1 is the
+separately approved backup extension, not part of P5 or of these tools.
 
 On any STOP:
 - First, a read-only status.
@@ -284,7 +298,24 @@ pin to this record, and assert:
    - `python3-pip-whl` 24.0+dfsg-1ubuntu1.3;
    - `python3-setuptools-whl` 68.1.2-2ubuntu1.2.
 
-   The packages are verified by the SHA-256 of the signed index.
+   Read-only preparation on 2026-12-11 found:
+   - **Python and the packages.** `python3.12` is 3.12.3-1ubuntu0.18, `ensurepip` is absent, and none of the three
+     packages is installed.
+   - **Signed metadata.** The apt `InRelease` files verify against the Ubuntu archive keyring (`gpgv`). The
+     `noble-updates` and `noble-security` package indexes are the ones those signed files name. Both list exactly
+     these versions:
+     - `python3.12-venv`: 5682 bytes, `252099298ac464b0083303796cecd34e9e37021ed3aff4f41685f59a6f6d7999`;
+     - `python3-pip-whl`: 1706638 bytes, `4b7c50db8f261b208c1d9cde8db148c1f682cc516957b986ada5088cfcee1359`;
+     - `python3-setuptools-whl`: 716284 bytes, `edfa94cc1f6a33af99cfaf6ebfe35dbcd9c4bdd8555b90c0d8e78479faf5c8f0`.
+   - **Simulation.** `apt-get -s` installs these 3 new packages: 0 upgraded, 0 removed.
+   - **Pending restarts.** needrestart (list only) reports no service restart pending.
+   - **Units.** The signer and witness incarnations are still the pinned ones.
+   - **Automatic updates.** Unattended upgrades stay enabled. They take the security origins only, so the 16 pending
+     `noble-updates` upgrades (systemd 255.4-1ubuntu8.19 among them) are not installed by them.
+
+   The proposed install takes the debs by those hashes and installs them with `dpkg -i`, as the DEV window's T0
+   step did. That runs no apt hook, so needrestart is never invoked. Afterwards it re-checks `ensurepip`, both unit
+   incarnations and the unchanged upgradable list. It runs only under its own owner go.
 4. **Ledger snapshot.** On production the ledger rests as one file, so a status taken while the signer happens to
    write is `LEDGER_UNREADABLE` (fail-closed) and is simply taken again. The rare race in which the signer's last
    connection closes exactly while a live-WAL snapshot opens could leave the empty `-wal` / `-shm` files that any
