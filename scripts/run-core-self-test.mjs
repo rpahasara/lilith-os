@@ -50,8 +50,10 @@ await build({
       import { runEdgeAuthSelfTest } from "@/server/edge-auth/self-test";
       import { runWebHostingSelfTest } from "@/server/web-hosting/self-test";
       import { runCorrectionsSelfTest } from "@/lib/corrections/corrections-self-test";
+      import { runPresenceRecoverySelfTest } from "@/lib/presence/presence-recovery-self-test";
+      import { runAvatarBytesSelfTest } from "@/lib/presence/avatar-bytes-self-test";
       const results = [...(await runCoreSelfTest()), ...runMemorySelfTest(), ...(await runArchiveSelfTest()), ...runExplorerSelfTest(), ...runAtlasPreviewSelfTest(), ...(await runAtlasRealSelfTest()), ...(await runConversationSelfTest()),
-                       ...(await runShellHealthSelfTest()), ...runControlsSelfTest(), ...runShellSelfTest(), ...runWorkspaceP16SelfTest(), ...runMotionP17SelfTest(), ...runMobileOverflowSelfTest(), ...runMobileNavP18SelfTest(), ...(await runBeliefsP19SelfTest()), ...(await runSystemP19bSelfTest()), ...(await runAutomationsStatusSelfTest()), ...runFoundationsSelfTest(), ...runGlobalSurfaceSelfTest(), ...runShellPresenceSelfTest(), ...runHomeSelfTest(), ...(await runTurnSelfTest()), ...(await runVoiceSelfTest()), ...runDiagnosticsSelfTest(), ...(await runDataModeSelfTest()), ...(await runEdgeAuthSelfTest()), ...(await runWebHostingSelfTest()), ...runCorrectionsSelfTest()];
+                       ...(await runShellHealthSelfTest()), ...runControlsSelfTest(), ...runShellSelfTest(), ...runWorkspaceP16SelfTest(), ...runMotionP17SelfTest(), ...runMobileOverflowSelfTest(), ...runMobileNavP18SelfTest(), ...(await runBeliefsP19SelfTest()), ...(await runSystemP19bSelfTest()), ...(await runAutomationsStatusSelfTest()), ...runFoundationsSelfTest(), ...runGlobalSurfaceSelfTest(), ...runShellPresenceSelfTest(), ...runHomeSelfTest(), ...(await runTurnSelfTest()), ...(await runVoiceSelfTest()), ...runDiagnosticsSelfTest(), ...(await runDataModeSelfTest()), ...(await runEdgeAuthSelfTest()), ...(await runWebHostingSelfTest()), ...runCorrectionsSelfTest(), ...runPresenceRecoverySelfTest(), ...(await runAvatarBytesSelfTest())];
       const failed = results.filter((r) => !r.pass);
       for (const r of results) {
         console.log((r.pass ? "PASS" : "FAIL").padEnd(5) + r.name.padEnd(38) + (r.detail ?? ""));

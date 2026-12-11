@@ -16,7 +16,8 @@ import {
   type VRMAnimation,
 } from "@pixiv/three-vrm-animation";
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { fetchAvatarBytes } from "@/lib/presence/avatar-bytes";
 import type { PresenceSignal } from "@/lib/presence";
 import type {
   NormalizedAttentionPoint,
@@ -51,7 +52,8 @@ import {
   type OrchestratorMode,
   type OrchestratorReadout,
 } from "@/lib/hsin-motion-orchestrator";
-import { reportProblem } from "@/lib/diagnostics";
+import { describeError, reportProblem } from "@/lib/diagnostics";
+import { presenceRenderReport } from "@/lib/presence/renderer-report";
 
 // Development-only diagnostics; dropped from production builds (see lib/diagnostics).
 const DEV_DIAGNOSTICS = process.env.NODE_ENV !== "production";
@@ -63,6 +65,42 @@ const AVATAR_URL = process.env.NEXT_PUBLIC_HSIN_AVATAR_VERSION
   ? `/avatar/hsin-${process.env.NEXT_PUBLIC_HSIN_AVATAR_VERSION}.vrm`
   : "/assets/avatars/Hsin_FINAL_EXPORT_WORKING_FIXED.vrm";
 const RELAXED_IDLE_VRMA_URL = "/assets/animations/hsin-relaxed-idle.vrma";
+
+/**
+ * GLTFLoader for Hsin's VRM that gets verified bytes first (lib/presence/
+ * avatar-bytes: the packaged gzip copy decompressed in the browser, or the
+ * original; checked complete before parsing) and then parses exactly as
+ * GLTFLoader.load would. Same plugins, same parse, same model.
+ */
+class VerifiedAvatarLoader extends GLTFLoader {
+  load(
+    url: string,
+    onLoad: (gltf: GLTF) => void,
+    _onProgress?: (event: ProgressEvent) => void,
+    onError?: (error: unknown) => void,
+  ): void {
+    this.manager.itemStart(url);
+    const fail = (error: unknown) => {
+      onError?.(error);
+      this.manager.itemError(url);
+      this.manager.itemEnd(url);
+    };
+    fetchAvatarBytes(url)
+      .then(({ buffer }) => {
+        const base = url.slice(0, url.lastIndexOf("/") + 1);
+        this.parse(
+          buffer,
+          base,
+          (gltf) => {
+            onLoad(gltf);
+            this.manager.itemEnd(url);
+          },
+          fail,
+        );
+      })
+      .catch(fail);
+  }
+}
 // Calibration/diagnostic surfaces are OFF by default, including in `next dev`.
 // Opt in explicitly with NEXT_PUBLIC_PRESENCE_DEBUG=1 for the full tooling, or
 // (localhost only) with ?presencePreview=1 for just the control panel — see
@@ -1053,7 +1091,7 @@ function HsinAvatar({
   );
   const neutralSolutionKey = useRef("");
   const neutralSolution = useRef(new Map<VRMHumanBoneName, THREE.Quaternion>());
-  const gltf = useLoader(GLTFLoader, AVATAR_URL, (loader) => {
+  const gltf = useLoader(VerifiedAvatarLoader, AVATAR_URL, (loader) => {
     loader.register((parser) => new VRMLoaderPlugin(parser));
   });
   const vrm = gltf.userData.vrm as VRM;
@@ -1063,6 +1101,12 @@ function HsinAvatar({
   const vrmAnimation = (
     vrmaGltf.userData.vrmAnimations as VRMAnimation[] | undefined
   )?.[0];
+  // Both files are downloaded and parsed; what follows builds her from them.
+  const stagedFor = useRef<VRM | null>(null);
+  if (stagedFor.current !== vrm) {
+    stagedFor.current = vrm;
+    presenceRenderReport.setStage("initialising");
+  }
   const vrmaPlayback = useMemo(() => {
     if (!vrmAnimation) return null;
     const clip = createVRMAnimationClip(vrmAnimation, vrm);
@@ -1996,6 +2040,7 @@ function HsinAvatar({
   }, [camera, vrm]);
 
   useFrame((renderState, delta) => {
+    if (presenceRenderReport.getStage() !== "rendering") presenceRenderReport.setStage("rendering");
     if (!rig.current) return;
 
     const d = Math.min(delta, 0.05);
@@ -3509,20 +3554,137 @@ export function AvatarScene({
   // universally safe: it only ever acts on a genuinely lost context.
   const [canvasGeneration, setCanvasGeneration] = useState(0);
   const remountCountRef = useRef(0);
+  // Set when the bounded remounts are spent: thrown below so the presence
+  // stage records it as a renderer failure (stage "graphics-recovery") and
+  // runs its own bounded retry, instead of leaving an empty canvas reported
+  // as live.
+  const [graphicsFailure, setGraphicsFailure] = useState<Error | null>(null);
+  if (graphicsFailure) {
+    presenceRenderReport.setStage("graphics-recovery");
+    throw graphicsFailure;
+  }
+  // Each canvas generation starts by creating its WebGL context.
+  const stagedGeneration = useRef(-1);
+  if (stagedGeneration.current !== canvasGeneration) {
+    stagedGeneration.current = canvasGeneration;
+    presenceRenderReport.setStage("context");
+  }
   const restoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stabilityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // The canvas currently on screen, and how to stop listening to it.
+  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const detachCanvasRef = useRef<(() => void) | null>(null);
+  // One pending "run when the page is visible again" for context recovery.
+  const visibilityWaitRef = useRef<(() => void) | null>(null);
+  const detachVisibilityWait = useCallback(() => {
+    if (visibilityWaitRef.current) {
+      document.removeEventListener("visibilitychange", visibilityWaitRef.current);
+      visibilityWaitRef.current = null;
+    }
+  }, []);
+  const waitUntilVisible = useCallback(
+    (run: () => void) => {
+      detachVisibilityWait();
+      const onChange = () => {
+        if (document.hidden) return;
+        detachVisibilityWait();
+        run();
+      };
+      visibilityWaitRef.current = onChange;
+      document.addEventListener("visibilitychange", onChange);
+    },
+    [detachVisibilityWait],
+  );
 
   useEffect(
     () => () => {
       if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
       if (stabilityTimerRef.current) clearTimeout(stabilityTimerRef.current);
+      detachVisibilityWait();
+      detachCanvasRef.current?.();
+      detachCanvasRef.current = null;
+      liveCanvasRef.current = null;
     },
-    [],
+    [detachVisibilityWait],
+  );
+
+  /**
+   * The bounded recovery for a canvas whose context is gone: lost while
+   * running, or lost/unavailable when its renderer was being created. Waits
+   * for the page to be visible, then the restore grace, then remounts the
+   * canvas; once the budget is spent it becomes a reported renderer failure.
+   */
+  const recoverContext = useCallback(
+    (cause: string) => {
+      if (stabilityTimerRef.current) {
+        clearTimeout(stabilityTimerRef.current);
+        stabilityTimerRef.current = null;
+      }
+      presenceRenderReport.countContextLoss();
+      if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
+      restoreTimerRef.current = null;
+      detachVisibilityWait();
+      // Phones lose the context when the page is hidden or the screen locks,
+      // and browsers restore it only once the page is visible again. Waiting
+      // (and remounting) while hidden would spend the bounded budget where
+      // no restore can happen, so the grace starts when the page is visible.
+      const startGrace = () => {
+        restoreTimerRef.current = setTimeout(() => {
+          restoreTimerRef.current = null;
+          if (document.hidden) {
+            waitUntilVisible(startGrace);
+            return;
+          }
+          if (remountCountRef.current >= MAX_CONTEXT_REMOUNTS) {
+            reportProblem("Hsin", "WebGL context still lost; remount budget exhausted — reporting a renderer failure");
+            setGraphicsFailure(
+              new Error(`WebGL context not restored after ${MAX_CONTEXT_REMOUNTS} canvas remounts (${cause})`),
+            );
+            return;
+          }
+          remountCountRef.current += 1;
+          reportProblem("Hsin", `WebGL context not restored — remounting canvas (${remountCountRef.current}/${MAX_CONTEXT_REMOUNTS})`);
+          setCanvasGeneration((g) => g + 1);
+        }, CONTEXT_RESTORE_GRACE_MS);
+      };
+      if (document.hidden) waitUntilVisible(startGrace);
+      else startGrace();
+    },
+    [detachVisibilityWait, waitUntilVisible],
+  );
+
+  /**
+   * Create the renderer R3F would create (same parameters), but catch a
+   * failure: R3F builds it inside an un-awaited promise, so a throw there
+   * (no context, or a context already lost — three reads a null shader
+   * precision) never reaches an error boundary and leaves an empty canvas
+   * reported as live. Here it enters the same bounded recovery as a loss.
+   */
+  const createRenderer = useCallback(
+    (defaults: THREE.WebGLRendererParameters) => {
+      try {
+        return new THREE.WebGLRenderer(defaults);
+      } catch (error) {
+        reportProblem("Hsin", "WebGL renderer could not be created", error);
+        recoverContext(describeError(error));
+        throw error;
+      }
+    },
+    [recoverContext],
   );
 
   const handleCanvasCreated = useCallback(
     (state: { gl: THREE.WebGLRenderer }) => {
       const canvasEl = state.gl.domElement;
+      // Only the canvas on screen may drive recovery. R3F force-loses the
+      // context of a canvas it unmounts (a remount, leaving the page), and that
+      // disposal must not read as a loss: it would trigger another remount,
+      // whose disposal would trigger another, until the budget was spent.
+      detachCanvasRef.current?.();
+      liveCanvasRef.current = canvasEl;
+      // The context exists; the VRM download and parse come next (HsinAvatar suspends on them).
+      if (presenceRenderReport.getStage() === "context") presenceRenderReport.setStage("loading");
       // A freshly created context that survives a few seconds is healthy — give
       // the bounded remount budget back so unrelated later losses can recover.
       if (stabilityTimerRef.current) clearTimeout(stabilityTimerRef.current);
@@ -3531,25 +3693,12 @@ export function AvatarScene({
       }, 5000);
 
       const onLost = (event: Event) => {
+        if (liveCanvasRef.current !== canvasEl || !canvasEl.isConnected) return;
         // Critical: without preventDefault the context is permanently dead and
         // Hsin never comes back on her own.
         event.preventDefault();
-        if (stabilityTimerRef.current) {
-          clearTimeout(stabilityTimerRef.current);
-          stabilityTimerRef.current = null;
-        }
         reportProblem("Hsin", "WebGL context lost — awaiting restoration");
-        if (restoreTimerRef.current) clearTimeout(restoreTimerRef.current);
-        restoreTimerRef.current = setTimeout(() => {
-          restoreTimerRef.current = null;
-          if (remountCountRef.current >= MAX_CONTEXT_REMOUNTS) {
-            reportProblem("Hsin", "WebGL context still lost; remount budget exhausted — leaving static fallback");
-            return;
-          }
-          remountCountRef.current += 1;
-          reportProblem("Hsin", `WebGL context not restored — remounting canvas (${remountCountRef.current}/${MAX_CONTEXT_REMOUNTS})`);
-          setCanvasGeneration((g) => g + 1);
-        }, CONTEXT_RESTORE_GRACE_MS);
+        recoverContext("lost");
       };
 
       const onRestored = () => {
@@ -3557,14 +3706,24 @@ export function AvatarScene({
           clearTimeout(restoreTimerRef.current);
           restoreTimerRef.current = null;
         }
+        detachVisibilityWait();
         remountCountRef.current = 0;
         if (DEV_DIAGNOSTICS) console.info("[Hsin] WebGL context restored");
       };
 
       canvasEl.addEventListener("webglcontextlost", onLost, false);
       canvasEl.addEventListener("webglcontextrestored", onRestored, false);
+      detachCanvasRef.current = () => {
+        canvasEl.removeEventListener("webglcontextlost", onLost, false);
+        canvasEl.removeEventListener("webglcontextrestored", onRestored, false);
+      };
+      // A context can be lost between its creation and these listeners (a
+      // phone evicting a just-remounted context under GPU memory pressure).
+      // That loss event has already fired, so handle it now; otherwise the
+      // canvas would stay empty while reported as live.
+      if (state.gl.getContext().isContextLost()) onLost(new Event("webglcontextlost", { cancelable: true }));
     },
-    [],
+    [detachVisibilityWait, recoverContext],
   );
 
   return (
@@ -3573,7 +3732,8 @@ export function AvatarScene({
       camera={{ position: [0, 0, 4.25], fov: 36 }}
       dpr={[1, 2]}
       frameloop={paused ? "never" : "always"}
-      gl={{ antialias: true, alpha: true, powerPreference: "high-performance" }}
+      // R3F's defaults are exactly the previous settings: high-performance, antialias, alpha.
+      gl={createRenderer}
       style={{ background: "transparent" }}
       onCreated={handleCanvasCreated}
     >
@@ -3657,6 +3817,16 @@ export function AvatarScene({
   );
 }
 
-useLoader.preload(GLTFLoader, AVATAR_URL, (loader) => {
+/**
+ * Forget a cached VRM/VRMA load (including a failed one, which the loader
+ * cache would otherwise rethrow forever) so a renderer retry downloads and
+ * parses again. Only called after a renderer failure.
+ */
+export function clearAvatarLoaderCache(): void {
+  useLoader.clear(VerifiedAvatarLoader, AVATAR_URL);
+  useLoader.clear(GLTFLoader, RELAXED_IDLE_VRMA_URL);
+}
+
+useLoader.preload(VerifiedAvatarLoader, AVATAR_URL, (loader) => {
   loader.register((parser) => new VRMLoaderPlugin(parser));
 });
