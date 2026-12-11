@@ -113,7 +113,8 @@ export function runMobileOverflowSelfTest(): Result[] {
     /className="relative flex h-full flex-col items-center justify-between pb-1 pt-2 max-xl:@container"/.test(hero));
   const stage = read("src", "components", "presence", "presence-stage.tsx");
   check("the frame-rate fallback still swaps the avatar for the static bloom",
-    /fps < 20/.test(stage) && /lowStreak\.current >= 2/.test(stage) && /!webgl \|\| degraded\) \{\s*content = <StaticPresence \/>/.test(stage));
+    /PERF_FLOOR_FPS = 20;/.test(read("src", "lib", "presence", "perf-guard.ts")) && /PERF_LOW_WINDOWS = 2;/.test(read("src", "lib", "presence", "perf-guard.ts")) &&
+    /!webgl \|\| degraded\) \{\s*content = <StaticPresence animate=\{!reducedMotion\} \/>/.test(stage));
 
   return out;
 }

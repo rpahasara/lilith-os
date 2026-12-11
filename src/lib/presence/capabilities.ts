@@ -29,10 +29,15 @@ export function detectWebGL(): boolean {
   if (typeof document === "undefined") return true; // assume yes during SSR
   try {
     const canvas = document.createElement("canvas");
-    const gl =
-      canvas.getContext("webgl2") ||
+    const gl = (canvas.getContext("webgl2") ||
       canvas.getContext("webgl") ||
-      canvas.getContext("experimental-webgl");
+      canvas.getContext("experimental-webgl")) as WebGLRenderingContext | null;
+    // Release the probe context at once. Browsers cap live WebGL contexts per
+    // page (lower on phones) and evict the oldest when a new one is created;
+    // an unreleased probe on every Command Center, System and Atlas visit
+    // counts toward that cap until garbage collection, and the oldest live
+    // context is usually Lilith's.
+    gl?.getExtension("WEBGL_lose_context")?.loseContext();
     return !!gl;
   } catch {
     return false;

@@ -11,13 +11,21 @@
  * shared cache (including Cloudflare's edge) may store it, so the avatar is
  * never served to anyone who has not passed Cloudflare Access + the app's own
  * check. Packaging (scripts/package-web.mjs) adds a gzip copy next to the server
- * (avatar-cache/hsin-<version>.vrm.gz, about 31% of the original); it is served
- * with Content-Encoding: gzip to clients that accept it.
+ * (avatar-cache/hsin-<version>.vrm.gz, about 31% of the original).
+ *
+ * The gzip copy is its own resource, /avatar/hsin-<version>.vrm.gz, served as
+ * plain `application/gzip` bytes that the browser decompresses itself
+ * (DecompressionStream, see components/presence/avatar-loader). It is NEVER
+ * sent as `Content-Encoding: gzip` on the .vrm URL: the packaged Next 16.4.5
+ * server drops that header (and Content-Length) from this route while still
+ * sending the compressed bytes, so every browser without a cached copy got
+ * gzip labelled as a VRM and could not read her ("the renderer failed",
+ * 2026-12-10). Nothing here depends on an encoding header surviving Next or
+ * Cloudflare: /avatar/hsin-<version>.vrm is always the original bytes.
  */
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 
 export const AVATAR_SOURCE = "public/assets/avatars/Hsin_FINAL_EXPORT_WORKING_FIXED.vrm";
 export const AVATAR_CACHE_DIR = "avatar-cache";
@@ -52,6 +60,13 @@ export function versionedAvatarName(version: string): string {
   return `hsin-${version}.vrm`;
 }
 
+/** The packaged gzip copy, as its own URL (plain gzip bytes, no Content-Encoding). */
+export function versionedAvatarGzipName(version: string): string {
+  return `${versionedAvatarName(version)}.gz`;
+}
+
+export const AVATAR_GZIP_CONTENT_TYPE = "application/gzip";
+
 export function acceptsGzip(acceptEncoding: string | null): boolean {
   if (!acceptEncoding) return false;
   return acceptEncoding.split(",").some((part) => {
@@ -66,37 +81,87 @@ export interface AvatarRequest {
   name: string;
   version: string | undefined;
   method: "GET" | "HEAD";
-  acceptEncoding: string | null;
+  /** Not used for the response: there is no content negotiation (see the file header). */
+  acceptEncoding?: string | null;
   ifNoneMatch: string | null;
   root?: string; // server working directory (standalone root when packaged)
 }
 
-/** Build the avatar response. Pure apart from reading the files it serves. */
+/**
+ * A web stream over a file that stops reading when the client goes away.
+ * (`Readable.toWeb` kept pushing into a closed controller after a cancelled
+ * download and crashed the request with "Controller is already closed".)
+ */
+export function fileBody(path: string): ReadableStream<Uint8Array> {
+  const file = createReadStream(path);
+  let done = false;
+  const finish = () => {
+    done = true;
+    file.destroy();
+  };
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      file.on("data", (chunk) => {
+        if (done) return;
+        try {
+          controller.enqueue(new Uint8Array(chunk as Buffer));
+          if ((controller.desiredSize ?? 1) <= 0) file.pause();
+        } catch {
+          finish();
+        }
+      });
+      file.on("end", () => {
+        if (done) return;
+        done = true;
+        try {
+          controller.close();
+        } catch {
+          /* already cancelled */
+        }
+      });
+      file.on("error", (error) => {
+        if (done) return;
+        done = true;
+        try {
+          controller.error(error);
+        } catch {
+          /* already cancelled */
+        }
+      });
+    },
+    pull() {
+      if (!done) file.resume();
+    },
+    cancel() {
+      finish();
+    },
+  });
+}
+
+/**
+ * Build the avatar response. Pure apart from reading the files it serves.
+ * `/avatar/hsin-<v>.vrm` is the original bytes; `/avatar/hsin-<v>.vrm.gz` the
+ * packaged gzip copy as plain bytes (404 when not packaged, e.g. local dev).
+ * Neither ever carries Content-Encoding.
+ */
 export function avatarResponse(req: AvatarRequest): Response {
   const root = req.root ?? process.cwd();
-  if (!req.version || !VERSION.test(req.version) || req.name !== versionedAvatarName(req.version)) {
-    return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
-  }
-  const gzipPath = join(root, AVATAR_CACHE_DIR, `${versionedAvatarName(req.version)}.gz`);
-  const rawPath = join(root, AVATAR_SOURCE);
-  const gzip = acceptsGzip(req.acceptEncoding) && existsSync(gzipPath);
-  const path = gzip ? gzipPath : rawPath;
-  if (!existsSync(path)) {
-    return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
-  }
+  const notFound = () => new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+  if (!req.version || !VERSION.test(req.version)) return notFound();
+  const gzip = req.name === versionedAvatarGzipName(req.version);
+  if (!gzip && req.name !== versionedAvatarName(req.version)) return notFound();
+  const path = gzip ? join(root, AVATAR_CACHE_DIR, versionedAvatarGzipName(req.version)) : join(root, AVATAR_SOURCE);
+  if (!existsSync(path)) return notFound();
   const etag = `"${req.version}${gzip ? "-gz" : ""}"`;
   const headers: Record<string, string> = {
-    "content-type": AVATAR_CONTENT_TYPE,
+    "content-type": gzip ? AVATAR_GZIP_CONTENT_TYPE : AVATAR_CONTENT_TYPE,
     "cache-control": AVATAR_CACHE_CONTROL,
     etag,
-    vary: "Accept-Encoding",
     "x-content-type-options": "nosniff",
   };
-  if (gzip) headers["content-encoding"] = "gzip";
   const matches = (req.ifNoneMatch ?? "").split(",").map((t) => t.trim().replace(/^W\//, "")).includes(etag);
   if (matches) return new Response(null, { status: 304, headers });
   headers["content-length"] = String(statSync(path).size);
   if (req.method === "HEAD") return new Response(null, { status: 200, headers });
-  const body = Readable.toWeb(createReadStream(path)) as unknown as ReadableStream<Uint8Array>;
-  return new Response(body, { status: 200, headers });
+  return new Response(fileBody(path), { status: 200, headers });
 }

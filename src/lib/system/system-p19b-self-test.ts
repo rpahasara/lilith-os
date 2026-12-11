@@ -106,9 +106,12 @@ export async function runSystemP19bSelfTest(): Promise<Result[]> {
   presenceRenderReport.reset();
   const stage = read("src", "components", "presence", "presence-stage.tsx");
   check("the stage reports every branch it draws",
-    ["preference-off", "reduced-motion", "no-webgl", "performance", "error", "live"].every((r) => stage.includes(`"${r}"`)) && /onFailure=\{\(\) => setFailed\(true\)\}/.test(stage));
-  check("the performance guard still degrades on the same rule", /fps < 20/.test(stage) && /lowStreak\.current >= 2/.test(stage) && /windowStart < measureAfter/.test(stage));
-  check("the error boundary tells the stage", /this\.props\.onFailure\?\.\(\)/.test(read("src", "components", "presence", "presence-fallback.tsx")));
+    ["preference-off", "reduced-motion", "no-webgl", "performance", "error", "live"].every((r) => stage.includes(`"${r}"`)) && /onFailure=\{handleFailure\}/.test(stage) && /setFailed\(true\)/.test(stage));
+  const guard = read("src", "lib", "presence", "perf-guard.ts");
+  check("the performance guard still degrades on the same rule",
+    /PERF_FLOOR_FPS = 20;/.test(guard) && /PERF_LOW_WINDOWS = 2;/.test(guard) && /fps < PERF_FLOOR_FPS/.test(guard) &&
+    /lowStreak >= PERF_LOW_WINDOWS/.test(guard) && /windowStart >= notJudgedBefore/.test(guard) && /createPerfWindowCounter/.test(stage));
+  check("the error boundary tells the stage", /this\.props\.onFailure\?\.\(error\)/.test(read("src", "components", "presence", "presence-fallback.tsx")));
 
   /* preferences ------------------------------------------------------------------------- */
   const caps = read("src", "lib", "presence", "capabilities.ts");
