@@ -47,9 +47,11 @@ from pathlib import Path
 try:                                         # CI2 PR-2: per-turn grounding telemetry (observability only)
     from . import grounding_trace as _gt
     from . import subject as _subject        # CI2 PR-3: conversational subject
+    from . import knowledge as _knowledge    # CI2 PR-4: provenance-aware knowledge
 except ImportError:                          # loaded outside the package (tests that exec this file alone)
     import grounding_trace as _gt            # type: ignore
     import subject as _subject               # type: ignore
+    import knowledge as _knowledge           # type: ignore
 
 
 def _gtn(name, *args, **kwargs):
@@ -86,6 +88,8 @@ MAX_GROUNDING_CHARS = 16000
 TRUNCATION_MARK = "\n[grounding truncated]"
 
 _ID = r"[A-Za-z0-9._~%-]{1,64}"
+BELIEF_HISTORY_PATH = (r"/os/world/(?!owner[:.])[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){0,3}"
+                       r":[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,63}:[a-z][a-z0-9_]{0,63}\?history=1")
 READ_ALLOWLIST = tuple(re.compile(p) for p in (
     r"/os/world",
     r"/os/world\?entity_type=career\.application(?:&entity_id=" + _ID + r")?",
@@ -96,6 +100,9 @@ READ_ALLOWLIST = tuple(re.compile(p) for p in (
     r"/os/goals\?state=[A-Za-z_]{1,32}",
     r"/os/goals/focus",
     r"/career/applications",
+    # CI2 PR-4: one belief's history, by its exact key (type:id:predicate), never an owner-context belief, nothing
+    # but history=1. No '%' (no encoded '/' or ':'), so no other /os/world/... route can be reached through it.
+    BELIEF_HISTORY_PATH,
 ))
 
 
@@ -504,7 +511,7 @@ def hardened_turn_evidence(message, corr):
 # that read a record by application get it back from the private key, and only for the duration of the call.
 _PRIVATE_APP = "private_app_id"
 _INTENT_DETECTORS = ("detect_intent", "detect_goal_intent", "detect_reasoning_intent", "detect_planning_intent", "detect_ethics_intent")
-_INTENT_ARGUMENT = {"build_subject_grounding": 2, "build_attention_candidates": 2, "build_motivation_snapshot": 2, "select_reasoning_input_m": 2, "build_planning_input": 2, "build_ethical_input": 2}
+_INTENT_ARGUMENT = {"build_knowledge_grounding": 2, "build_subject_grounding": 2, "build_attention_candidates": 2, "build_motivation_snapshot": 2, "select_reasoning_input_m": 2, "build_planning_input": 2, "build_ethical_input": 2}
 _INTENT_KEYWORDS = {"build_grounding": "intent", "build_goal_grounding": "gintent"}
 
 
@@ -641,6 +648,46 @@ def _build_subject_grounding(message, session_key, intent):
     return suffix, action
 
 
+def belief_history_path(key):
+    """The one read path for a belief's history; None when the key cannot be expressed on the allowlist."""
+    path = "/os/world/%s?history=1" % str(key or "")
+    return path if _path_allowed(path) else None
+
+
+def _build_knowledge_grounding(message, session_key, intent, kinds):
+    """CI2 PR-4: the grounded knowledge context for a provenance / confidence / history question about the live
+    subject: the PROD policy, then the subject's current beliefs labelled by how they are known, then their history
+    (a few exact-key reads), with personal notes and external research kept apart. Read-only."""
+    live = _live_subject()
+    if live is None:
+        return None
+    res, index, e = live
+    suffix, action = _LEGACY.build_grounding(message, session_key, dict(intent or {}, belief=False, draft=False),
+                                             do_write=False)
+    ranked = _subject.rank_beliefs(e.beliefs, message, e.ref)[: _subject.SUBJECT_FACTS_MAX]
+    histories, read = {}, 0
+    for key in _knowledge.history_targets(ranked, message):
+        path = belief_history_path(key)
+        if path is None:
+            continue
+        detail = _LEGACY._get_json(path)
+        read += 1
+        if isinstance(detail, dict) and detail.get("key") == key:
+            histories[key] = detail.get("history")
+            for b in ranked:                      # the detail read is the fresher record of the same belief
+                if b.get("key") == key and detail.get("owner_correction"):
+                    b["owner_correction"] = detail["owner_correction"]
+    block = _knowledge.render(e.label(), e.entity_type, res.method, kinds, ranked, histories)
+    policy = _LEGACY.FALLBACK_POLICY
+    rest = suffix[len(policy):].lstrip("\n") if isinstance(suffix, str) and suffix.startswith(policy) else ""
+    _gtn("note_beliefs", ranked, len(e.beliefs), "subject_first_relevance", "conversational_subject",
+         lane="knowledge")
+    _gtn("note_section", "belief_history", bool(histories), "read:%d" % read, sum(
+        len((h or {}).get("values") or []) for h in histories.values()), False)
+    _gtn("note_sources", ("world_model", "belief_history", "agent_default"))
+    return policy + "\n\n" + block + (("\n\n" + rest) if rest else ""), action
+
+
 def _traced_reasoning_input(original):
     """CI2 PR-2: note what the reasoning input carries (belief refs, Executive focus) and why. CI2 PR-3: with a live
     conversational subject, apply subject precedence first."""
@@ -712,6 +759,7 @@ def _load_legacy():
         module.select_reasoning_input = _traced_reasoning_input(module.select_reasoning_input)
         module.build_entity_index = _build_entity_index      # CI2 PR-3 (a read through the governed seam)
         module.build_subject_grounding = _build_subject_grounding
+        module.build_knowledge_grounding = _build_knowledge_grounding
         if _GOAL_POLICY_ANCHOR in module.GOAL_POLICY:      # G3: the prompt offered both the id and the title, and never said which to use
             module.GOAL_POLICY = module.GOAL_POLICY.replace(_GOAL_POLICY_ANCHOR, _GOAL_TITLE_RULE + _GOAL_POLICY_ANCHOR, 1)
         if _WORLD_FALLBACK_ANCHOR in module.FALLBACK_POLICY:
@@ -762,7 +810,7 @@ def _entry(name, unavailable=_raise_unavailable):
                 _BUDGET.reset(token)
         if name in _INTENT_DETECTORS:
             return _private_intent(result)
-        if name in ("build_grounding", "build_goal_grounding", "build_subject_grounding"):
+        if name in ("build_grounding", "build_goal_grounding", "build_subject_grounding", "build_knowledge_grounding"):
             if result is None:
                 return None
             suffix, action = result
@@ -795,6 +843,7 @@ motivation_trace = _entry("motivation_trace", lambda: {"fallback_reason": "cogni
 select_reasoning_input_m = _entry("select_reasoning_input_m")
 build_entity_index = _entry("build_entity_index", lambda: None)
 build_subject_grounding = _entry("build_subject_grounding")
+build_knowledge_grounding = _entry("build_knowledge_grounding")
 build_planning_input = _entry("build_planning_input")
 build_ethical_input = _entry("build_ethical_input")
 
@@ -808,6 +857,7 @@ def explicit_subject(intent):
 
 GATEWAY_API = (
     "explicit_subject", "build_entity_index", "set_turn_subject", "build_subject_grounding",
+    "build_knowledge_grounding",
     "detect_intent", "detect_goal_intent", "detect_reasoning_intent", "detect_planning_intent",
     "detect_ethics_intent", "build_grounding", "build_goal_grounding", "build_attention_candidates",
     "build_motivation_snapshot", "motivation_candidates", "motivation_trace", "select_reasoning_input_m",

@@ -150,8 +150,23 @@ class FakeCore:
             key = urllib.parse.unquote(path[len("/os/world/"):])
             for b in self.world["beliefs"]:
                 if b["key"] == key:
-                    return {"belief": b, "history": b.get("history") or [], "meta": self.world["meta"]}
-            return {"belief": None}
+                    out = copy.deepcopy(b)
+                    out.pop("history", None)
+                    if (q.get("history") or ["0"])[0] == "1":     # the Core API ?history=1 shape (PR-4)
+                        values = [{"value": h["value"], "epistemic_state": h.get("epistemic_state"),
+                                   "source_class": h.get("source_class"), "observed_at": h.get("observed_at"),
+                                   "recorded_at": None, "current": False, "superseded": False}
+                                  for h in b.get("history") or []]
+                        values.append({"value": b["value"], "epistemic_state": b["epistemic_state"],
+                                       "source_class": (b.get("provenance") or [{}])[0].get("source_class"),
+                                       "observed_at": None, "recorded_at": None, "current": True,
+                                       "superseded": False})
+                        trace = [{"reason": "owner_confirmed:wco.synthetic", "prev_epistemic": "INFERRED",
+                                  "new_epistemic": "USER_ASSERTED"}] if b.get("correction_revision") else []
+                        out["history"] = b.get("history_override") or {"values": values, "trace": trace,
+                                                                        "withheld": None}
+                    return out
+            return {}
         if path == "/os/goals":
             return self.goals
         if path == "/os/goals/focus":
@@ -187,7 +202,7 @@ class Router:
         settings = dict(cognitive_enabled=True, cognitive_mode="live", cognitive_channels=["*"],
                         goals_enabled=True, goals_mode="live", reasoning_enabled=True, reasoning_mode="live",
                         workspace_enabled=True, workspace_mode="live", social_lean_enabled=True,
-                        social_lean_channels=["*"], subject_mode="off")
+                        social_lean_channels=["*"], subject_mode="off", knowledge_mode="off")
         settings.update(cfg_overrides)
         for k, v in settings.items():
             setattr(cfg, k, v)

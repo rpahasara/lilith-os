@@ -3141,16 +3141,51 @@ def os_world(entity_type: str = None, entity_id: str = None,
 
 
 @app.get("/os/world/{key}")
-def os_world_key(key: str):
+def os_world_key(key: str, history: int = 0):
     _world_ensure_once()
     conn = _world_ro_conn()
     try:
         r = conn.execute("SELECT * FROM world_belief WHERE key=?", (key,)).fetchone()
         if r is None:
             raise HTTPException(status_code=404, detail="no belief for key")  # honest UNKNOWN
-        return _belief_to_wire(r, conn, _cc_index(conn))
+        wire = _belief_to_wire(r, conn, _cc_index(conn))
+        if history:
+            wire["history"] = _belief_history(conn, r, wire.get("owner_correction"))
+        return wire
     finally:
         conn.close()
+
+
+BELIEF_HISTORY_MAX = 20
+
+
+def _belief_history(conn, r, correction):
+    """CI2 PR-4: how a belief came to hold its value, read-only: the values its evidence recorded (oldest first, each
+    with its epistemic state and source class, and whether it is the current value) and its reconciliation trace
+    (state changes and reasons; no values). What the owner hid stays hidden (ADR-0017): a belief whose field or
+    application the owner retracted or quarantined gets no history, and evidence from a hidden message or a revoked
+    correction is left out and counted."""
+    if correction and correction.get("state") in CC_HIDING:
+        return {"withheld": "owner_%s" % correction["state"].lower(), "values": [], "trace": []}
+    values, withheld = [], 0
+    for e in conn.execute("SELECT value_json, epistemic_state, source_class, observed_at, ingested_at, superseded, note"
+                          " FROM world_belief_evidence WHERE belief_key = ? ORDER BY id", (r["key"],)).fetchall():
+        note = e["note"] or ""
+        if "[owner_hidden:" in note or "[owner_revoked:" in note:
+            withheld += 1
+            continue
+        values.append({"value": json.loads(e["value_json"]), "epistemic_state": e["epistemic_state"],
+                       "source_class": e["source_class"], "observed_at": e["observed_at"],
+                       "recorded_at": e["ingested_at"], "current": e["value_json"] == r["value_json"],
+                       "superseded": bool(e["superseded"])})
+    trace = [{"at": t["at"], "prev_epistemic": t["prev_epistemic"], "new_epistemic": t["new_epistemic"],
+              "prev_lifecycle": t["prev_lifecycle"], "new_lifecycle": t["new_lifecycle"],
+              "source_class": t["source_class"], "reason": t["reconciliation_reason"]}
+             for t in conn.execute("SELECT at, prev_epistemic, new_epistemic, prev_lifecycle, new_lifecycle,"
+                                   " source_class, reconciliation_reason FROM world_belief_trace WHERE belief_key = ?"
+                                   " ORDER BY id", (r["key"],)).fetchall()]
+    return {"values": values[-BELIEF_HISTORY_MAX:], "trace": trace[-BELIEF_HISTORY_MAX:],
+            "withheld": withheld or None}
 
 # ============================================================================
 # END SLICE 7 — WORLD MODEL + WORKING MEMORY (Phase B)
