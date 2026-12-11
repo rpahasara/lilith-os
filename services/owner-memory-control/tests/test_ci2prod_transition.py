@@ -181,6 +181,9 @@ class Base(unittest.TestCase):
             self.archive, self.stamp, self.manifest = T19.archive_for(self.out, NEW, self.new_payloads)
         stack.enter_context(mock.patch.object(CI2, "NEW_MANIFEST_SHA256", self.manifest))
         stack.enter_context(mock.patch.object(S.I, "verify_archive", self.verify_v3))
+        # The venv prerequisite is a host fact (the fake host's `python3 -m venv` is a seam): present unless a test
+        # removes it.
+        stack.enter_context(mock.patch.object(S, "venv_available", lambda: True))
 
     def verify_v3(self, archive, attestation, expected):
         assert set(CI2.LAYOUT_ADDED) | set(E23.PAYLOAD_ADDED) <= I.EXPECTED_PATHS, "stage must bind layout v3"
