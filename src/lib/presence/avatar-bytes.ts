@@ -112,17 +112,31 @@ export async function fetchAvatarBytes(url: string, options: AvatarFetchOptions 
       problems.push(`original: HTTP ${res.status}`);
       break;
     }
-    let buffer = await res.arrayBuffer();
+    const label = `original${cache === "reload" ? " (reloaded)" : ""}`;
+    let buffer: ArrayBuffer;
+    try {
+      buffer = await res.arrayBuffer();
+    } catch (error) {
+      // an interrupted download: fetch it fresh
+      problems.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
     if (gunzip && isGzip(buffer)) {
-      buffer = await gunzip(bytesToStream(buffer));
+      try {
+        buffer = await gunzip(bytesToStream(buffer));
+      } catch (error) {
+        // corrupted gzip bytes: fetch them fresh
+        problems.push(`${label} (gzip bytes): ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
       const problem = glbProblem(buffer);
       if (!problem) return { buffer, via: "original-gzip-bytes" };
-      problems.push(`original (gzip bytes): ${problem}`);
+      problems.push(`${label} (gzip bytes): ${problem}`);
       continue;
     }
     const problem = glbProblem(buffer);
     if (!problem) return { buffer, via: cache === "reload" ? "original-reload" : "original" };
-    problems.push(`original${cache === "reload" ? " (reloaded)" : ""}: ${problem}`);
+    problems.push(`${label}: ${problem}`);
   }
 
   throw new Error(`avatar bytes not usable — ${problems.join("; ") || "no response"}`);

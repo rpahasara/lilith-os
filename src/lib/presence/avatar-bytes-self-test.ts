@@ -87,6 +87,36 @@ export async function runAvatarBytesSelfTest(): Promise<Result[]> {
       s.calls.at(-1) === `${URL_V}#reload`);
   }
   {
+    // a body read that fails part-way (connection dropped) enters the fresh-cache retry
+    const s = server((u, init) => {
+      if (u.endsWith(".gz")) return new Response("nf", { status: 404 });
+      if (init?.cache === "reload") return bytes(glb);
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(glb.slice(0, 1000)));
+          c.error(new TypeError("network error"));
+        },
+      });
+      return new Response(body);
+    });
+    const r = await fetchAvatarBytes(URL_V, { fetchImpl: s.fetchImpl, gunzip: nodeGunzip });
+    check("an interrupted body read on the original is fetched again bypassing the cache",
+      r.via === "original-reload" && same(r.buffer, glb) && s.calls.at(-1) === `${URL_V}#reload`, s.calls.join(","));
+  }
+  {
+    // corrupted gzip bytes on the original URL (decompression throws) enter the fresh-cache retry
+    const s = server((u, init) => {
+      if (u.endsWith(".gz")) return new Response("nf", { status: 404 });
+      if (init?.cache === "reload") return bytes(glb);
+      const broken = Buffer.from(gz);
+      broken.fill(0x55, 10, 400);
+      return bytes(broken);
+    });
+    const r = await fetchAvatarBytes(URL_V, { fetchImpl: s.fetchImpl, gunzip: nodeGunzip });
+    check("corrupted gzip bytes on the original are fetched again bypassing the cache",
+      r.via === "original-reload" && same(r.buffer, glb) && s.calls.at(-1) === `${URL_V}#reload`, s.calls.join(","));
+  }
+  {
     const s = server((u) => (u.endsWith(".gz") ? bytes(gz.subarray(0, 300)) : bytes(glb)));
     const r = await fetchAvatarBytes(URL_V, { fetchImpl: s.fetchImpl, gunzip: nodeGunzip });
     check("a broken gzip copy falls back to the original", r.via === "original" && same(r.buffer, glb));
