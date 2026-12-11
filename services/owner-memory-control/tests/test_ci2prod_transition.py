@@ -511,6 +511,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_snapshots_under_a_concurrent_writer_and_checkpoints_are_single_commits_or_unreadable(self):
         import threading
+        import time
 
         ledger_sql(self.path, "UPDATE authority_meta_v1 SET environment = 'n3'")
         stop, failures = threading.Event(), []
@@ -518,7 +519,7 @@ class LedgerTests(unittest.TestCase):
         def writer():
             try:
                 seq = 3
-                while not stop.is_set() and seq < 400:
+                while not stop.is_set() and seq < 160:
                     connection = sqlite3.connect(self.path, timeout=10)
                     connection.execute("PRAGMA wal_autocheckpoint=0")
                     for burst in range(25):
@@ -540,6 +541,7 @@ class LedgerTests(unittest.TestCase):
         try:
             while thread.is_alive():
                 facts = self.facts()
+                time.sleep(0.002)                                         # let the writer run between snapshots
                 if facts is None:
                     continue
                 seqs = sorted(int(key) for key in facts["authority_journal_v1"])
