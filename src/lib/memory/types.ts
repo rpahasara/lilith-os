@@ -148,6 +148,28 @@ export interface EntityRef {
   id: string;
   type: EntityType;
   label: string;
+  /** "about": the memory is about this entity. "evidence": only named in the received message (ADR-0017) — e.g.
+   *  the organisation a message came from after the owner confirmed a different company. Never a shared subject. */
+  relation?: "about" | "evidence";
+  /** knowledge label of the link: interpreted, you_confirmed, disputed or received. */
+  knowledge?: string;
+}
+
+/** One application field as a consumer shows it (ADR-0017): the current value, its label, and what the received
+ *  messages said when that differs. */
+export interface FieldKnowledge {
+  current: string | null;
+  /** interpreted | you_confirmed | disputed | retracted */
+  label: string;
+  received?: string;
+}
+
+export interface RecordKnowledge {
+  message?: string;
+  activityType?: string;
+  /** owner state of the application: CONFIRMED, DISPUTED, or undefined. */
+  application?: string;
+  fields: Record<string, FieldKnowledge>;
 }
 
 export interface MemoryRecord {
@@ -172,6 +194,8 @@ export interface MemoryRecord {
   lastAccessed?: string; // ISO
   /** ids of related memories (for the detail drawer). */
   related: string[];
+  /** current vs received values of the application this memory belongs to (career records only). */
+  knowledge?: RecordKnowledge;
 }
 
 /** An entity in Lilith's world — feeds the relationship preview. */
@@ -182,6 +206,10 @@ export interface Entity {
   subtitle?: string;
   /** how many memories reference this entity. */
   memoryCount: number;
+  /** received (recorded from messages) for organisations and people. */
+  knowledge?: string;
+  /** an application's fields with their knowledge labels. */
+  facts?: Record<string, FieldKnowledge>;
 }
 
 /** A directed relationship between two entities (Person→Company, etc.). */
@@ -191,6 +219,8 @@ export interface Relationship {
   to: string; // entity id
   /** human label for the edge, e.g. "works at", "built with". */
   kind: string;
+  /** knowledge label of the edge as the source gave it. */
+  knowledge?: string;
 }
 
 /* ----------------------------------------------------------------- aggregates */

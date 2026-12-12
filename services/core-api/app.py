@@ -177,15 +177,18 @@ def career_activity(limit: int = 50):
         """ % _cc_col(conn, "career_activities", "source_message_id", "ca."),
             (limit if idx.empty else min(2000, limit * 10),)).fetchall()
 
-        hidden = _cc_hidden_app_ids(conn, idx) if not idx.empty else set()
+        views = _cc_consumer_views(conn, idx)
         out = []
         for row in rows:
             d = dict(row)
             mid = d.pop("source_message_id", None)
-            if d["application_id"] in hidden or idx.message_hidden(mid):
+            view = views.get(d["application_id"])
+            if view is None or idx.message_hidden(mid):
                 continue                   # owner-retracted or quarantined (ADR-0017)
-            # the message was received (observed); its activity type is the classifier's interpretation
-            d["knowledge"] = {"message": "received", "activity_type": "interpreted"}
+            # company/role are the current (corrected) values; what the message said stays under knowledge.fields
+            d["company"] = view["values"]["company"] if view["values"]["company"] is not None else "Unknown"
+            d["role"] = view["values"]["role"]
+            d["knowledge"] = _cc_record_knowledge(view, idx)
             out.append(d)
         return out[:limit]
 
@@ -518,7 +521,7 @@ def os_overview():
         },
 
         "recent_activity": [
-            dict(row)
+            dict(row, knowledge="received")      # a record of what arrived or happened, not a stated fact
             for row in recent_audit
         ],
     }
@@ -591,6 +594,56 @@ def _pct(conf):
     return round(c * 100) if c <= 1 else round(c)
 
 
+# ADR-0017 consumers (CI2 remediation PR-1): every career consumer reads one correction-aware view per application,
+# built from `_cc_app_view`. Current values carry their knowledge label; what the received messages said stays visible as
+# history. Raw CRM rows are read, never written. A confirmed value that has no CRM entity is shown as a label of the
+# application, never as a new entity or relationship.
+_CC_ORG_EVIDENCE = "named in message"
+
+
+def _cc_consumer_views(conn, idx=None):
+    """{application id: view} for every application a consumer may show; owner-hidden applications are absent.
+    view = _cc_app_view(...) + "evidence": the raw values as received (stage, role, company name)."""
+    idx = _cc_index(conn) if idx is None else idx
+    views = {}
+    for app_id, stage, role, company in conn.execute(
+            "SELECT ja.id, ja.stage, ja.role_title, c.name FROM job_applications ja"
+            " LEFT JOIN companies c ON c.id = ja.company_id").fetchall():
+        view = _cc_app_view(conn, idx, app_id, stage, role, company)
+        if view is not None:
+            views[app_id] = dict(view, evidence={"stage": stage, "role": role, "company": company})
+    return views
+
+
+def _cc_field_knowledge(view):
+    """Per field: current value and knowledge label; `received` is what the messages said when it differs."""
+    out = {}
+    for field in CC_FIELDS:
+        current, received = view["values"].get(field), view["evidence"].get(field)
+        entry = {"current": current, "label": view["labels"].get(field)}
+        if received is not None and received != current:
+            entry["received"] = received
+        out[field] = entry
+    return out
+
+
+def _cc_record_knowledge(view, idx):
+    """The knowledge block of a career record: message received, activity type interpreted, application fields."""
+    return {"message": "received", "activity_type": "interpreted", "application": view["state"],
+            "fields": _cc_field_knowledge(view), "revision": idx.revision}
+
+
+def _cc_org_relation(view):
+    """(kind, knowledge) of the link from an application to the organisation recorded from its messages. It is "at" while
+    that organisation is the application's company (interpreted, disputed, or confirmed as the same); once the owner
+    confirmed another company or retracted it, the organisation is only the one the message named."""
+    label = view["labels"].get("company")
+    if label in ("interpreted", "disputed") or (
+            label == "you_confirmed" and view["values"].get("company") == view["evidence"].get("company")):
+        return "at", label
+    return _CC_ORG_EVIDENCE, "received"
+
+
 def _career_memory_records(conn):
     """career_activities carry real human titles/details — the richest career
     memory. (career_events is the underlying applied-signal table and would
@@ -608,21 +661,27 @@ def _career_memory_records(conn):
     """ % _cc_col(conn, "career_activities", "source_message_id", "ca.")).fetchall()
 
     idx = _cc_index(conn)
-    hidden = _cc_hidden_app_ids(conn, idx) if not idx.empty else set()
+    views = _cc_consumer_views(conn, idx)
     records = []
     for r in rows:
-        if r["application_id"] in hidden or idx.message_hidden(r["source_message_id"]):
+        view = views.get(r["application_id"])
+        if view is None or idx.message_hidden(r["source_message_id"]):
             continue                       # owner-retracted or quarantined (ADR-0017)
         entities = [{
             "id": "application_%s" % r["application_id"],
             "type": "application",
-            "label": r["role_title"] or "Application",
+            "label": view["values"]["role"] or "Application",
+            "relation": "about",
         }]
         if r["company_id"] is not None:
+            relation, org_knowledge = _cc_org_relation(view)
             entities.append({
                 "id": "company_%s" % r["company_id"],
                 "type": "company",
                 "label": r["company_name"] or "Company",
+                # "about" while it is the application's company; else only the organisation the message named
+                "relation": "about" if relation == "at" else "evidence",
+                "knowledge": org_knowledge,
             })
         summary = _clean(r["title"], 140) or "Career activity"
         content = _clean(r["details"], 320) or summary
@@ -646,8 +705,9 @@ def _career_memory_records(conn):
                 "label": "Career activity: %s" % (r["activity_type"] or "event"),
                 "at": at,
             },
-            # the message was received; the activity type is the classifier's interpretation (ADR-0017 D-4..D-7)
-            "knowledge": {"message": "received", "activity_type": "interpreted"},
+            # the message was received; the activity type is the classifier's interpretation; each application field
+            # carries its current value and label, and what the message said when that differs (ADR-0017 D-4..D-10)
+            "knowledge": _cc_record_knowledge(view, idx),
             "created_at": at,
             "updated_at": at,
             "last_accessed": None,
@@ -743,6 +803,7 @@ def _cc_memory_hidden(conn):
 def _memory_entities(conn, records):
     hidden_apps, hidden_companies, hidden_people = _cc_memory_hidden(conn)
     idx = _cc_index(conn)
+    views = _cc_consumer_views(conn, idx)
     counts = {}
     for r in records:
         for e in r["entities"]:
@@ -760,7 +821,7 @@ def _memory_entities(conn, records):
         entities.append({
             "id": eid, "type": "person", "label": label,
             "subtitle": p["role"] or (p["email"] if p["name"] else None),
-            "memory_count": counts.get(eid, 0),
+            "memory_count": counts.get(eid, 0), "knowledge": "received",
         })
 
     for c in conn.execute("SELECT id, name, domain FROM companies").fetchall():
@@ -771,6 +832,7 @@ def _memory_entities(conn, records):
             "id": eid, "type": "company",
             "label": c["name"] or "Company %s" % c["id"],
             "subtitle": c["domain"], "memory_count": counts.get(eid, 0),
+            "knowledge": "received",       # recorded from received messages; never an owner-admitted organisation
         })
 
     for a in conn.execute(
@@ -779,15 +841,17 @@ def _memory_entities(conn, records):
         if a["id"] in hidden_apps:
             continue
         eid = "application_%s" % a["id"]
-        stage, role = a["stage"], a["role_title"]
-        if not idx.empty:                  # the corrected stage and role
-            view = _cc_app_view(conn, idx, a["id"], stage, role, None)
-            if view is not None:
-                stage, role = view["values"]["stage"], view["values"]["role"]
+        view = views.get(a["id"])
+        if view is None:
+            continue
+        stage, role = view["values"]["stage"], view["values"]["role"]   # the corrected stage and role
         entities.append({
             "id": eid, "type": "application",
             "label": role or "Application %s" % a["id"],
             "subtitle": stage, "memory_count": counts.get(eid, 0),
+            # the corrected values as facts of the application: a confirmed organisation is a label here, never a new
+            # organisation entity or an edge (no duplicate canonical entity, no unadmitted relationship)
+            "state": view["state"], "facts": _cc_field_knowledge(view),
         })
 
     proj_dir = MEM / "projects"
@@ -811,6 +875,7 @@ def _memory_entities(conn, records):
 
 def _memory_relationships(conn):
     hidden_apps, hidden_companies, hidden_people = _cc_memory_hidden(conn)
+    views = _cc_consumer_views(conn)
     rels = []
     for p in conn.execute(
         "SELECT id, company_id FROM people WHERE company_id IS NOT NULL"
@@ -822,18 +887,22 @@ def _memory_relationships(conn):
             "from": "person_%s" % p["id"],
             "to": "company_%s" % p["company_id"],
             "kind": "works at",
+            "knowledge": "received",
         })
     for a in conn.execute(
         "SELECT id, company_id, recruiter_id FROM job_applications"
     ).fetchall():
         if a["id"] in hidden_apps:
             continue
-        if a["company_id"] is not None:
+        view = views.get(a["id"])
+        if a["company_id"] is not None and view is not None:
+            kind, knowledge = _cc_org_relation(view)
             rels.append({
                 "id": "rel_ac_%s" % a["id"],
                 "from": "application_%s" % a["id"],
                 "to": "company_%s" % a["company_id"],
-                "kind": "at",
+                "kind": kind,              # "at", or "named in message" when the owner confirmed another company
+                "knowledge": knowledge,
             })
         if a["recruiter_id"] is not None:
             rels.append({
@@ -841,6 +910,7 @@ def _memory_relationships(conn):
                 "from": "application_%s" % a["id"],
                 "to": "person_%s" % a["recruiter_id"],
                 "kind": "contact",
+                "knowledge": "received",
             })
     return rels
 
@@ -919,8 +989,12 @@ def memory_search(q: str = ""):
             " ".join(e["label"] for e in r["entities"]),
             r["provenance"]["label"],
         ]).lower()
-        if query in hay:
-            out.append(r)
+        # current (corrected) field values are searchable too, each hit says where it matched and with which label
+        fields = [{"field": f, "label": k.get("label"), "value": k.get("current")}
+                  for f, k in ((r.get("knowledge") or {}).get("fields") or {}).items()
+                  if k.get("current") is not None and query in str(k["current"]).lower()]
+        if query in hay or fields:
+            out.append(dict(r, match={"record": query in hay, "fields": fields}))
     return {"query": q, "records": out}
 
 

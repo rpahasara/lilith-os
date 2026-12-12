@@ -128,7 +128,9 @@ class CognitiveIntegrityAcceptance(unittest.TestCase):
                         labels)
             activity = app.career_activity()[0]                            # the one email received
             self.record("2 interpret", "the email is received, its type interpreted",
-                        activity["knowledge"] == {"message": "received", "activity_type": "interpreted"},
+                        (activity["knowledge"]["message"], activity["knowledge"]["activity_type"])
+                        == ("received", "interpreted")
+                        and {f["label"] for f in activity["knowledge"]["fields"].values()} == {"interpreted"},
                         activity["knowledge"])
 
             # 3. display -------------------------------------------------------------------------------------
