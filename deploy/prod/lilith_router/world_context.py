@@ -46,8 +46,10 @@ from pathlib import Path
 
 try:                                         # CI2 PR-2: per-turn grounding telemetry (observability only)
     from . import grounding_trace as _gt
+    from . import subject as _subject        # CI2 PR-3: conversational subject
 except ImportError:                          # loaded outside the package (tests that exec this file alone)
     import grounding_trace as _gt            # type: ignore
+    import subject as _subject               # type: ignore
 
 
 def _gtn(name, *args, **kwargs):
@@ -502,7 +504,7 @@ def hardened_turn_evidence(message, corr):
 # that read a record by application get it back from the private key, and only for the duration of the call.
 _PRIVATE_APP = "private_app_id"
 _INTENT_DETECTORS = ("detect_intent", "detect_goal_intent", "detect_reasoning_intent", "detect_planning_intent", "detect_ethics_intent")
-_INTENT_ARGUMENT = {"build_attention_candidates": 2, "build_motivation_snapshot": 2, "select_reasoning_input_m": 2, "build_planning_input": 2, "build_ethical_input": 2}
+_INTENT_ARGUMENT = {"build_subject_grounding": 2, "build_attention_candidates": 2, "build_motivation_snapshot": 2, "select_reasoning_input_m": 2, "build_planning_input": 2, "build_ethical_input": 2}
 _INTENT_KEYWORDS = {"build_grounding": "intent", "build_goal_grounding": "gintent"}
 
 
@@ -556,12 +558,111 @@ def _traced_belief_block(original, topk_default):
     return build_belief_block
 
 
+# ---- CI2 PR-3: the turn's conversational subject ----------------------------------------------------------
+_TURN_SUBJECT: contextvars.ContextVar = contextvars.ContextVar("lilith_turn_subject", default=None)
+
+
+def set_turn_subject(resolution, index):
+    """The gateway's resolved subject for this turn (live mode only); None clears it."""
+    _TURN_SUBJECT.set((resolution, index) if resolution is not None else None)
+
+
+def _live_subject():
+    held = _TURN_SUBJECT.get()
+    if held and held[0] is not None and held[0].resolved and held[1] is not None:
+        e = held[1].get(held[0].subject)
+        if e is not None:
+            return held[0], held[1], e
+    return None
+
+
+def _build_entity_index():
+    """One World-Model read (all beliefs) -> EntityIndex, or None when the World Model is unavailable."""
+    world = _LEGACY.fetch_world()
+    if world is None:
+        return None
+    return _subject.EntityIndex((world or {}).get("beliefs") or [])
+
+
+def _subject_tag_hits(text, e):
+    t = str(text or "")
+    short = "%s:%s" % (e.entity_type.rsplit(".", 1)[-1], e.entity_id)
+    return e.ref in t or re.search(r"(?<![\w.])" + re.escape(short) + r"(?![\w-])", t) is not None
+
+
+def _subject_precedence(ri, message):
+    """The conversational subject outranks Executive focus: the reasoning input carries the subject's ranked facts,
+    and goal / task / draft context only when it is about the subject. Unrelated focus is excluded, with a reason."""
+    live = _live_subject()
+    if live is None or not isinstance(ri, dict):
+        return ri, None
+    res, index, e = live
+    ranked = _subject.rank_beliefs(e.beliefs, message, e.ref)[: _LEGACY.TOPK]
+    ri["relevantBeliefs"] = [_LEGACY._belief_to_ref(b) for b in ranked]
+    ri["worldUnavailable"] = False
+    kept_goals = [g for g in (ri.get("goalCandidates") or []) if _subject_tag_hits(g, e)]
+    dropped = len(ri.get("goalCandidates") or []) - len(kept_goals)
+    ri["goalCandidates"] = kept_goals
+    focus = ri.get("currentFocus")
+    focus_kept = bool(focus) and any(str(g).split(" ", 1)[0] and str(focus).startswith(str(g).split(" ", 1)[0])
+                                     for g in kept_goals)
+    if focus and not focus_kept:
+        ri["currentFocus"] = None
+    ri["relevantTasks"] = [t for t in (ri.get("relevantTasks") or []) if _subject_tag_hits(t, e)]
+    ri["relevantDrafts"] = [d for d in (ri.get("relevantDrafts") or []) if _subject_tag_hits(d, e)]
+    if not _subject_tag_hits(ri.get("workspaceFocus"), e):
+        ri["workspaceFocus"] = "conversational subject: %s" % e.label()
+        ri["workspaceSelectionReason"] = "CONVERSATIONAL_SUBJECT"
+    ri["conversationSubject"] = {"label": e.label(), "entityType": e.entity_type, "resolvedBy": res.method}
+    return ri, {"focus_excluded": bool(focus and not focus_kept), "goals_excluded": dropped,
+                "focus_kept": focus_kept}
+
+
+def _build_subject_grounding(message, session_key, intent):
+    """The cognitive grounding with the conversational subject first: the PROD builder runs for its policy and any
+    pending / draft parts (its belief block is replaced), then the subject's facts, then other beliefs ranked by
+    relevance. The subject comes right after the policy, so the length cap cuts other material first."""
+    live = _live_subject()
+    if live is None:
+        return None
+    res, index, e = live
+    legacy_intent = dict(intent or {}, belief=False)
+    suffix, action = _LEGACY.build_grounding(message, session_key, legacy_intent, do_write=True)
+    others = [b for x in index.entities.values() if x is not e for b in x.beliefs]
+    block, shown_subject, shown_other = _subject.render_subject_block(res, index, message, others)
+    policy = _LEGACY.FALLBACK_POLICY
+    if isinstance(suffix, str) and suffix.startswith(policy):
+        rest = suffix[len(policy):].lstrip("\n")
+        suffix = policy + "\n\n" + block + (("\n\n" + rest) if rest else "")
+    else:
+        suffix = policy + "\n\n" + block
+    _gtn("note_beliefs", shown_subject + shown_other, len(others) + len(e.beliefs),
+         "subject_first_relevance", "conversational_subject", lane="cognitive")
+    return suffix, action
+
+
 def _traced_reasoning_input(original):
-    """CI2 PR-2: note what the reasoning input carries (belief refs, Executive focus) and why; input unchanged."""
+    """CI2 PR-2: note what the reasoning input carries (belief refs, Executive focus) and why. CI2 PR-3: with a live
+    conversational subject, apply subject precedence first."""
     def select_reasoning_input(message, session_key, rintent, snapshot, channel=None):
         ri = original(message, session_key, rintent, snapshot, channel=channel)
+        precedence = None
+        try:
+            ri, precedence = _subject_precedence(ri, message)
+        except Exception:
+            precedence = None
         try:
             ri = ri or {}
+            if precedence is not None:
+                refs = list(ri.get("relevantBeliefs") or [])
+                _gtn("note_beliefs", refs, len(refs), "subject_first_relevance", "conversational_subject",
+                     lane="reasoning")
+                _gtn("note_executive", False, "conversational_subject", in_context=bool(ri.get("currentFocus")),
+                     source="subject_related_goal" if precedence["focus_kept"] else None)
+                _gtn("note_section", "executive_focus", precedence["focus_kept"],
+                     "related_to_subject" if precedence["focus_kept"] else "unrelated_to_subject", 0, False)
+                _gtn("note_section", "reasoning_input", True, "conversational_subject", len(refs), False)
+                return ri
             refs = list(ri.get("relevantBeliefs") or [])
             bounded = ri.get("boundedBy") == "workspace"
             _gtn("note_beliefs", refs, len(refs), "workspace_selected" if bounded else "source_order_topk",
@@ -609,6 +710,8 @@ def _load_legacy():
         module.fetch_world = _traced_fetch_world(module.fetch_world)
         module.build_belief_block = _traced_belief_block(module.build_belief_block, module.TOPK)
         module.select_reasoning_input = _traced_reasoning_input(module.select_reasoning_input)
+        module.build_entity_index = _build_entity_index      # CI2 PR-3 (a read through the governed seam)
+        module.build_subject_grounding = _build_subject_grounding
         if _GOAL_POLICY_ANCHOR in module.GOAL_POLICY:      # G3: the prompt offered both the id and the title, and never said which to use
             module.GOAL_POLICY = module.GOAL_POLICY.replace(_GOAL_POLICY_ANCHOR, _GOAL_TITLE_RULE + _GOAL_POLICY_ANCHOR, 1)
         if _WORLD_FALLBACK_ANCHOR in module.FALLBACK_POLICY:
@@ -659,10 +762,12 @@ def _entry(name, unavailable=_raise_unavailable):
                 _BUDGET.reset(token)
         if name in _INTENT_DETECTORS:
             return _private_intent(result)
-        if name in ("build_grounding", "build_goal_grounding"):
+        if name in ("build_grounding", "build_goal_grounding", "build_subject_grounding"):
+            if result is None:
+                return None
             suffix, action = result
             capped = _cap(suffix)
-            section = "world_grounding" if name == "build_grounding" else "goal_grounding"
+            section = "goal_grounding" if name == "build_goal_grounding" else "world_grounding"
             _gtn("note_section", section, bool(capped), None if capped else "empty",
                              len(capped) if isinstance(capped, str) else 0,
                              isinstance(suffix, str) and capped is not suffix and capped != suffix)
@@ -688,6 +793,8 @@ build_motivation_snapshot = _entry("build_motivation_snapshot")
 motivation_candidates = _entry("motivation_candidates", list)
 motivation_trace = _entry("motivation_trace", lambda: {"fallback_reason": "cognition_unavailable"})
 select_reasoning_input_m = _entry("select_reasoning_input_m")
+build_entity_index = _entry("build_entity_index", lambda: None)
+build_subject_grounding = _entry("build_subject_grounding")
 build_planning_input = _entry("build_planning_input")
 build_ethical_input = _entry("build_ethical_input")
 
@@ -700,7 +807,7 @@ def explicit_subject(intent):
 
 
 GATEWAY_API = (
-    "explicit_subject",
+    "explicit_subject", "build_entity_index", "set_turn_subject", "build_subject_grounding",
     "detect_intent", "detect_goal_intent", "detect_reasoning_intent", "detect_planning_intent",
     "detect_ethics_intent", "build_grounding", "build_goal_grounding", "build_attention_candidates",
     "build_motivation_snapshot", "motivation_candidates", "motivation_trace", "select_reasoning_input_m",

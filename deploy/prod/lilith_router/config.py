@@ -51,6 +51,10 @@ class RouterConfig:
     commitments_mode: str = "off"          # P-4: off | shadow (log would-surface) | live (own a missed commitment)
     timeline_mode: str = "off"             # P-4 E-8: off | shadow (log) | live (dated memory timeline on time questions)
     turn_trace_enabled: bool = True     # P-1: turn_id on decision-log records + one turn-end record (metadata only)
+    # CI2 PR-3: conversational subject continuity. off | shadow (resolve + log only) | live (the subject takes
+    # precedence over unrelated Executive focus, grounds factual questions, asks when ambiguous). Needs the
+    # cognitive lane on the channel. Rollback: set off.
+    subject_mode: str = "off"
     log_path: str = ""              # decisions log; empty => <home>/lilith_router/decisions.log
 
     # ── Slice 7.2: World-Model-first cognitive lane (independent rollout) ────
@@ -332,6 +336,8 @@ def load() -> RouterConfig:
         cfg.full_agent_fallback = parse_fallback_chain(raw.get("full_agent_fallback"))
         cfg.recent_turns = int(raw.get("recent_turns", cfg.recent_turns))
         cfg.turn_trace_enabled = raw.get("turn_trace_enabled", True) is not False
+        mode = str(raw.get("subject_mode", "off")).strip().lower()
+        cfg.subject_mode = mode if mode in ("off", "shadow", "live") else "off"
         mode = str(raw.get("social_preferences_mode", "off")).strip().lower()
         cfg.social_preferences_mode = mode if mode in ("off", "shadow", "live") else "off"
         mode = str(raw.get("social_corrections_mode", "off")).strip().lower()

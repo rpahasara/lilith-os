@@ -58,6 +58,7 @@ from . import commitments as _commitments
 from . import timeline as _timeline
 from . import world_context as _world_context
 from . import grounding_trace as _gt
+from . import subject as _subject
 
 
 def _gtn(name, *args, **kwargs):
@@ -266,6 +267,8 @@ def _note_explicit_subject(intent) -> None:
     """CI2 PR-2: the subject as the PROD detectors resolve it today: an explicit application number in the current
     message, or none. (PR-3 adds the conversational resolver; its methods are recorded through the same field.)"""
     try:
+        if ((_gt._cur() or {}).get("subject") or {}).get("mode"):
+            return                               # CI2 PR-3: the conversational resolver already recorded the subject
         named = _world_context.explicit_subject(intent)
         if named is not None:
             _gtn("note_subject", named[0], named[1], "explicit_number")
@@ -273,6 +276,35 @@ def _note_explicit_subject(intent) -> None:
             _gtn("note_subject", None, None, "none")
     except Exception:
         pass
+
+
+def _resolve_subject(cfg, platform, chat_id, session_key, message):
+    """CI2 PR-3: the conversational subject of this turn, from the World Model and this conversation's previous
+    subject. Returns (resolution, live) or (None, False). Shadow mode resolves and records only. Never raises."""
+    _world_context.set_turn_subject(None, None)
+    mode = getattr(cfg, "subject_mode", "off")
+    if mode not in ("shadow", "live") or not cfg.cognitive_is_active(platform, str(chat_id)):
+        return None, False
+    try:
+        index = _world_context.build_entity_index()
+    except Exception:
+        index = None
+    if index is None:
+        _gtn("note_fallback", "subject", "index_unavailable")
+        return None, False
+    try:
+        previous = _subject.STORE.previous(session_key)
+        res = _subject.resolve(message, index, previous)
+        _subject.STORE.update(session_key, res)
+    except Exception:
+        _gtn("note_fallback", "subject", "resolver_failed")
+        return None, False
+    live = mode == "live" and cfg.cognitive_is_live(platform, str(chat_id))
+    _gtn("note_subject", res.subject, res.entity_type, res.method, mode="live" if live else "shadow",
+         previous=previous is not None, candidates=len(res.candidates), question=res.question)
+    if live:
+        _world_context.set_turn_subject(res, index)
+    return res, live
 
 
 def _log_goal(cfg, platform, chat_id, gintent, goal_mode, message) -> None:
@@ -535,6 +567,8 @@ def _lean_skip_reason(message: str, tctx) -> str:
         why = "responsibility"               # P4-5c: owning a missed commitment needs the full agent
     if not why and tctx.timeline and tctx.timeline_escalate:
         why = "timeline"                     # P-4: event-level time question -> full agent with search
+    if not why and getattr(tctx, "subject_grounded", False):
+        why = "grounded_subject"             # CI2 PR-3: a question about stored knowledge never takes the lean path
     return why
 
 
@@ -987,6 +1021,9 @@ def _route_turn_impl(
     _apply_commitments(cfg)
     _apply_timeline(cfg, message)
     tctx.reminder = _social_lean.reminder_request(message)    # agent note only; the lean skip routes it (2026-11-15)
+    _subject_res, _subject_live = _resolve_subject(cfg, platform, chat_id, session_key, message)
+    tctx.subject_grounded = bool(_subject_live and _subject_res is not None and _subject_res.resolved
+                                         and _subject_res.question)
 
     # ── Slice 7.2 cognitive lane (additive; belief / pending / draft turns) ──
     # Runs BEFORE the social/technical/work model decision so a belief or pending
@@ -1106,6 +1143,17 @@ def _route_turn_impl(
             except Exception:
                 logger.debug("lilith_router: ethics lane failed (fail-open)", exc_info=True)
     # -- end ethics lane --
+    # -- CI2 PR-3: a knowledge question whose subject is ambiguous gets a question back, never a guess --
+    if _subject_live and _subject_res is not None and _subject_res.ambiguous and _subject_res.question:
+        try:
+            draft_or_goal = bool((_world_context.detect_intent(message) or {}).get("draft")) or bool(
+                (_world_context.detect_goal_intent(message) or {}).get("goal_create"))
+        except Exception:
+            draft_or_goal = False
+        if not draft_or_goal:
+            STATE.record(session_key, message, WORK)
+            _gtn("note_route", "subject", "clarify", "ambiguous:%d" % len(_subject_res.candidates))
+            return {"final_response": _subject.clarification(_subject_res), "mode": "clarify"}
     if cfg.reasoning_is_active(platform, str(chat_id)):
         try:
             rintent = _world_context.detect_reasoning_intent(message)
@@ -1184,6 +1232,10 @@ def _route_turn_impl(
             intent = _world_context.detect_intent(message)
         except Exception:
             intent = None
+        if getattr(tctx, "subject_grounded", False) and not (intent or {}).get("any"):
+            # CI2 PR-3: a question about a resolved subject reaches the grounded path (RC-4 / RC-5)
+            intent = dict(intent or {}, any=True, belief=True)
+            _gtn("note_route", "subject", "grounded", "question_about_subject")
         if intent and intent.get("any"):
             _note_explicit_subject(intent)
             cog_live = cfg.cognitive_is_live(platform, str(chat_id))
@@ -1195,13 +1247,20 @@ def _route_turn_impl(
                 # grounded WORK turn untouched, and continuity stays sane.
                 STATE.record(session_key, message, WORK)
                 try:
-                    suffix, _action = _world_context.build_grounding(
-                        message=message,
-                        session_key=session_key,
-                        intent=intent,
-                        do_write=True,
-                        dedup=cfg.cognitive_draft_dedup,
-                    )
+                    subject_first = None
+                    if (_subject_live and _subject_res is not None and _subject_res.resolved
+                            and intent.get("belief") and not intent.get("draft")):
+                        subject_first = _world_context.build_subject_grounding(message, session_key, intent)
+                    if subject_first is not None:
+                        suffix, _action = subject_first
+                    else:
+                        suffix, _action = _world_context.build_grounding(
+                            message=message,
+                            session_key=session_key,
+                            intent=intent,
+                            do_write=True,
+                            dedup=cfg.cognitive_draft_dedup,
+                        )
                 except Exception:
                     suffix = None
                     logger.debug("lilith_router: build_grounding failed", exc_info=True)
