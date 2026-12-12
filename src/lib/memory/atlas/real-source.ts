@@ -156,8 +156,9 @@ export function projectRecord(r: MemoryRecord): AtlasNodeInput {
     detail: r.content,
     kind: r.kind,
     tags: [...r.tags],
-    entities: r.entities.map((e) => e.label),
-    entityRefs: r.entities.map((e) => ({ id: e.id, type: e.type, label: e.label })),
+    // an evidence-only entity stays readable, marked as such, but is not a subject: it joins no association
+    entities: r.entities.map((e) => (e.relation === "evidence" ? `${e.label} · named in message` : e.label)),
+    entityRefs: subjectEntities(r).map((e) => ({ id: e.id, type: e.type, label: e.label })),
     provenance: {
       kind: r.provenance.kind,
       label: r.provenance.label,
@@ -172,6 +173,13 @@ export function projectRecord(r: MemoryRecord): AtlasNodeInput {
 }
 
 const pairKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+/** The entities a record is about. An entity the record only names as evidence (ADR-0017: the organisation a received
+ *  message came from, once the owner confirmed another company) never draws a shared pathway, so the Atlas does not
+ *  imply a relationship nobody admitted. */
+export function subjectEntities(r: MemoryRecord) {
+  return r.entities.filter((e) => e.relation !== "evidence");
+}
 
 /** Drawing weights (never shown as values): source-stated links read first. */
 export const EXPLICIT_STRENGTH = 0.95;
@@ -267,7 +275,7 @@ export function projectLinks(records: MemoryRecord[], layout: BrainLayout): Atla
 
   const groups = new Map<string, string[]>();
   for (const r of records) {
-    for (const e of r.entities) {
+    for (const e of subjectEntities(r)) {
       const members = groups.get(e.id) ?? [];
       if (!members.includes(r.id)) members.push(r.id);
       groups.set(e.id, members);
@@ -310,8 +318,8 @@ export function projectLinks(records: MemoryRecord[], layout: BrainLayout): Atla
   // each drawn shared pathway names every entity the two records share
   for (const key of sharedPairs) {
     const [source, target] = key.split("|");
-    const theirs = new Map(byId.get(target)!.entities.map((e) => [e.id, e.label]));
-    const both = byId.get(source)!.entities.filter((e) => theirs.has(e.id));
+    const theirs = new Map(subjectEntities(byId.get(target)!).map((e) => [e.id, e.label]));
+    const both = subjectEntities(byId.get(source)!).filter((e) => theirs.has(e.id));
     const unique = [...new Map(both.map((e) => [e.id, e.label])).entries()].sort((a, b) => (a[1] < b[1] ? -1 : 1));
     const via = unique.map(([, label]) => label);
     out.set(`shared:${key}`, {
