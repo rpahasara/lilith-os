@@ -59,6 +59,7 @@ from . import timeline as _timeline
 from . import world_context as _world_context
 from . import grounding_trace as _gt
 from . import subject as _subject
+from . import knowledge as _knowledge
 
 
 def _gtn(name, *args, **kwargs):
@@ -1154,6 +1155,28 @@ def _route_turn_impl(
             STATE.record(session_key, message, WORK)
             _gtn("note_route", "subject", "clarify", "ambiguous:%d" % len(_subject_res.candidates))
             return {"final_response": _subject.clarification(_subject_res), "mode": "clarify"}
+    # -- CI2 PR-4: how-do-you-know questions about the subject take the grounded knowledge path --
+    if (_subject_live and _subject_res is not None and _subject_res.resolved
+            and getattr(cfg, "knowledge_mode", "off") == "live" and cfg.cognitive_is_live(platform, str(chat_id))):
+        kinds = _knowledge.knowledge_intent(message)
+        if kinds:
+            try:
+                knowledge = _world_context.build_knowledge_grounding(
+                    message, session_key, {"any": True, "belief": True, "pending": False, "draft": False,
+                                           "example_only": False, "app_id": None}, kinds)
+            except Exception:
+                knowledge = None
+                logger.debug("lilith_router: knowledge grounding failed (fail-open)", exc_info=True)
+            if knowledge and knowledge[0]:
+                _gtn("note_route", "knowledge", "grounded", ",".join(kinds))
+                STATE.record(session_key, message, WORK)
+                base = (combined_ephemeral or "").strip()
+                if getattr(cached_agent, "model", None) == cfg.groq_model:
+                    _evict(runner, session_key)
+                return {"turn_route": turn_route,
+                        "combined_ephemeral": (base + "\n\n" + knowledge[0]) if base else knowledge[0],
+                        "force_rebuild": True, "mode": "knowledge"}
+            _gtn("note_fallback", "knowledge", "grounding_unavailable")
     if cfg.reasoning_is_active(platform, str(chat_id)):
         try:
             rintent = _world_context.detect_reasoning_intent(message)

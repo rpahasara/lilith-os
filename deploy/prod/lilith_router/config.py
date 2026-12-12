@@ -55,6 +55,9 @@ class RouterConfig:
     # precedence over unrelated Executive focus, grounds factual questions, asks when ambiguous). Needs the
     # cognitive lane on the channel. Rollback: set off.
     subject_mode: str = "off"
+    # CI2 PR-4: provenance-aware knowledge. off | live (confidence / source / history / correction / verification
+    # questions about the live subject take the grounded knowledge path). Needs subject_mode live. Rollback: off.
+    knowledge_mode: str = "off"
     log_path: str = ""              # decisions log; empty => <home>/lilith_router/decisions.log
 
     # ── Slice 7.2: World-Model-first cognitive lane (independent rollout) ────
@@ -338,6 +341,8 @@ def load() -> RouterConfig:
         cfg.turn_trace_enabled = raw.get("turn_trace_enabled", True) is not False
         mode = str(raw.get("subject_mode", "off")).strip().lower()
         cfg.subject_mode = mode if mode in ("off", "shadow", "live") else "off"
+        mode = str(raw.get("knowledge_mode", "off")).strip().lower()
+        cfg.knowledge_mode = mode if mode in ("off", "live") else "off"
         mode = str(raw.get("social_preferences_mode", "off")).strip().lower()
         cfg.social_preferences_mode = mode if mode in ("off", "shadow", "live") else "off"
         mode = str(raw.get("social_corrections_mode", "off")).strip().lower()
