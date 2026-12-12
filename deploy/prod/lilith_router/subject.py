@@ -35,7 +35,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 MAX_TURNS = 8                      # a subject not referred to for this many turns is stale
 TTL_SECONDS = 30 * 60
@@ -65,7 +65,10 @@ _SWITCH_RE = re.compile(
     r"moving on|let'?s talk about|switch(ing)? (topics?|subjects?)|forget (that|it)|unrelated|on another note|"
     r"by the way|btw)\b", re.IGNORECASE)
 _QUESTION_RE = re.compile(
-    r"\?|^\s*(who|what|when|where|which|why|how|is|are|was|were|do|does|did|has|have|can|could|should|will|would)\b",
+    r"\?|^\s*(who|what|when|where|which|why|how|is|are|was|were|do|does|did|has|have|can|could|should|will|would)\b"
+    # a request for stored information is a question too ("remind me ...", "tell me about ...", "catch me up")
+    r"|\b(remind|tell|show|update|brief|catch)\s+me\b|^\s*(recap|summari[sz]e|give me)\b"
+    r"|\bwhat'?s\s+(going on|happening|new|the latest|the status|up)\b",
     re.IGNORECASE)
 
 _MONTHS = {m: i + 1 for i, m in enumerate(
@@ -135,6 +138,7 @@ class Entity:
     predicate_words: set = field(default_factory=set)   # from predicate names
     values: Dict[str, str] = field(default_factory=dict)        # predicate -> current short string value
     history_values: List[str] = field(default_factory=list)     # earlier values the beliefs record
+    state_words: Set[str] = field(default_factory=set)          # one-word state values ("interview", "planted")
     dates: List[Tuple[int, int, int]] = field(default_factory=list)
 
     @property
@@ -168,6 +172,8 @@ class EntityIndex:
             s = _short_str(b.get("value"))
             if s:
                 e.values[pred] = s
+                if not _namelike(s) and len(s) >= 4 and s.isalpha() and s.lower() not in _STOP:
+                    e.state_words.add(_singular(s.lower()))
             d = _value_date(b.get("value"))
             if d:
                 e.dates.append(d)
@@ -257,6 +263,14 @@ def _name_hits(index: EntityIndex, text: str, history: bool) -> Dict[str, int]:
                     if distinctive and all(w in mw for w in distinctive) and len(hit) >= 2 \
                             and len(hit) >= len(vw) - 1:
                         scores[ref] = max(scores.get(ref, 0), sum(len(w) for w in hit))
+                        continue
+                # a name is usually said by its head word ("Halcyon" for "Halcyon Synthetic Systems"): the value's
+                # first word, used by no other entity, long enough to be a name. A shared head ("Synthetic ...")
+                # never singles an entity out, and a later word ("... Employer") is not a name on its own.
+                head = vw[0] if vw else None
+                if head and index.word_df.get(head, 0) == 1 and len(head) >= 4 and head not in _STOP \
+                        and head in set(content_words(text)):
+                    scores[ref] = max(scores.get(ref, 0), len(head))
     return scores
 
 
@@ -286,7 +300,7 @@ def _role_hits(index: EntityIndex, text: str) -> Tuple[List[Entity], bool]:
     mw = {_singular(w) for w in content_words(text)}
     best, best_score = [], 0
     for e in index.entities.values():
-        score = 2 * len(mw & e.type_words) + len(mw & e.predicate_words)
+        score = 2 * len(mw & e.type_words) + len(mw & (e.predicate_words | e.state_words))
         if score > best_score:
             best, best_score = [e], score
         elif score and score == best_score:
@@ -387,7 +401,7 @@ def _strong_role(text: str, roles: Sequence[Entity]) -> bool:
     """A definite reference ('the interview', 'the trip') to one of several: ambiguous, worth a question."""
     low = text.lower()
     for e in roles:
-        for w in e.type_words | e.predicate_words:
+        for w in e.type_words | e.predicate_words | e.state_words:
             if re.search(r"\b(the|my|our|that|this)\s+%s" % re.escape(w), low):
                 return True
     return False
