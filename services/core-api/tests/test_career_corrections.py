@@ -184,7 +184,10 @@ class EpistemicSeparation(Base):
         labels = next(x for x in app.career_applications() if x["id"] == a)["correction"]["labels"]
         self.assertEqual(labels, {"stage": "interpreted", "role": "interpreted", "company": "interpreted"})
         activity = app.career_activity()[0]
-        self.assertEqual(activity["knowledge"], {"message": "received", "activity_type": "interpreted"})
+        self.assertEqual((activity["knowledge"]["message"], activity["knowledge"]["activity_type"]),
+                         ("received", "interpreted"))
+        self.assertEqual({f: v["label"] for f, v in activity["knowledge"]["fields"].items()},
+                         {"stage": "interpreted", "role": "interpreted", "company": "interpreted"})
 
     def test_pre_existing_observed_career_beliefs_are_relabelled_once_with_a_trace(self):
         app.career_intake({"items": [item("m-old")]}, x_lilith_os_career_intake=TOKEN)

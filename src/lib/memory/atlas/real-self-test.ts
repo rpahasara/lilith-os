@@ -234,6 +234,26 @@ export async function runAtlasRealSelfTest(): Promise<Result[]> {
   ], layout);
   check("a drawn pathway names every entity the pair shares", pair.length === 1 && pair[0].via?.length === 2);
 
+  /* ADR-0017: an organisation only named in the message is not a shared subject ----------------- */
+  const named = { ...ACME, relation: "evidence", knowledge: "received" };
+  const evidencePair = [
+    normalizeRecord(raw("ev1", { category: "career", entities: [{ id: "application_9", type: "application", label: "Test Role", relation: "about" }, named] })),
+    normalizeRecord(raw("ev2", { category: "work", entities: [ACME] })),
+  ];
+  check("an evidence-only organisation draws no shared pathway", projectLinks(evidencePair, layout).length === 0);
+  check("an evidence-only organisation stays readable, marked as named in the message",
+    projectRecord(evidencePair[0]).entities.includes("Acme Test Co · named in message") &&
+      !(projectRecord(evidencePair[0]).entityRefs ?? []).some((e) => e.id === ACME.id));
+  const evGraph = buildRealGraph({ ...snapshotOf([]), records: evidencePair }, layout);
+  check("an evidence-only organisation forms no association", associationsOf("ev1", evGraph.nodes, evGraph.links).shared.length === 0);
+  check("the relation and knowledge labels survive normalisation",
+    evidencePair[0].entities[1].relation === "evidence" && evidencePair[0].entities[1].knowledge === "received");
+  const withFields = normalizeRecord(raw("kf", { knowledge: { message: "received", activity_type: "interpreted",
+    fields: { company: { current: "Confirmed Test Co", label: "you_confirmed", received: "Acme Test Co" }, bad: 3 } } }));
+  check("field knowledge keeps current, label and received; malformed fields are dropped",
+    withFields.knowledge?.fields.company?.received === "Acme Test Co" && withFields.knowledge?.fields.company?.label === "you_confirmed" &&
+      !("bad" in (withFields.knowledge?.fields ?? {})));
+
   /* reconciliation ------------------------------------------------------------- */
   const store = createAtlasStore(buildRealGraph(snapshotOf(BASE), layout), layout);
   const placed = store.node("c1")!.position.join();
