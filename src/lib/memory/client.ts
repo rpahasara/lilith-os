@@ -19,12 +19,14 @@ import {
   type Entity,
   type EntityRef,
   type EntityType,
+  type FieldKnowledge,
   type MemoryCategory,
   type MemoryData,
   type MemoryKind,
   type MemoryOverview,
   type MemoryRecord,
   type ProvenanceKind,
+  type RecordKnowledge,
   type Relationship,
 } from "./types";
 import { fetchEndpoint, toDiagnostics, type EndpointResult } from "@/lib/api";
@@ -69,10 +71,37 @@ function arr(v: unknown): unknown[] {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 function normalizeEntityRef(r: any): EntityRef {
-  return {
+  const ref: EntityRef = {
     id: str(r.id ?? r.entity_id ?? Math.random().toString(36).slice(2)),
     type: asEntityType(r.type ?? r.entity_type),
     label: str(r.label ?? r.name ?? "Unknown"),
+  };
+  if (r.relation === "about" || r.relation === "evidence") ref.relation = r.relation;
+  if (typeof r.knowledge === "string") ref.knowledge = r.knowledge;
+  return ref;
+}
+
+/** Field knowledge as the Core API gives it; anything malformed is dropped, never guessed. */
+export function normalizeFields(raw: any): Record<string, FieldKnowledge> | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out: Record<string, FieldKnowledge> = {};
+  for (const [field, v] of Object.entries(raw as Record<string, any>)) {
+    if (!v || typeof v !== "object" || typeof v.label !== "string") continue;
+    const f: FieldKnowledge = { current: v.current == null ? null : str(v.current), label: v.label };
+    if (v.received != null) f.received = str(v.received);
+    out[field] = f;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function normalizeKnowledge(raw: any): RecordKnowledge | undefined {
+  const fields = normalizeFields(raw?.fields);
+  if (!fields) return undefined;
+  return {
+    message: typeof raw.message === "string" ? raw.message : undefined,
+    activityType: typeof raw.activity_type === "string" ? raw.activity_type : undefined,
+    application: typeof raw.application === "string" ? raw.application : undefined,
+    fields,
   };
 }
 
@@ -95,6 +124,7 @@ export function normalizeRecord(r: any): MemoryRecord {
     updatedAt: r.updated_at ? str(r.updated_at) : undefined,
     lastAccessed: r.last_accessed ? str(r.last_accessed) : undefined,
     related: arr(r.related ?? r.related_ids).map((x) => str(x)),
+    knowledge: normalizeKnowledge(r.knowledge),
   };
 }
 
@@ -122,6 +152,8 @@ export function normalizeEntity(r: any): Entity {
     label: str(r.label ?? r.name ?? "Unknown"),
     subtitle: r.subtitle ? str(r.subtitle) : r.role ? str(r.role) : undefined,
     memoryCount: num(r.memory_count ?? r.memoryCount) ?? 0,
+    knowledge: typeof r.knowledge === "string" ? r.knowledge : undefined,
+    facts: normalizeFields(r.facts),
   };
 }
 
@@ -131,6 +163,7 @@ export function normalizeRelationship(r: any, i: number): Relationship {
     from: str(r.from ?? r.source),
     to: str(r.to ?? r.target),
     kind: str(r.kind ?? r.label ?? "related to"),
+    knowledge: typeof r.knowledge === "string" ? r.knowledge : undefined,
   };
 }
 

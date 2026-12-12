@@ -47,6 +47,14 @@ function NotStated({ children = "Not stated by the source." }: { children?: Reac
   return <p className="text-caption text-ink-faint" data-not-stated="">{children}</p>;
 }
 
+
+/** ADR-0017 knowledge labels in words. */
+const FIELD_LABEL: Record<string, string> = {
+  interpreted: "interpreted from the message",
+  you_confirmed: "confirmed by you",
+  disputed: "disputed by you",
+  retracted: "retracted by you",
+};
 export interface MemoryDetailProps {
   record: MemoryRecord;
   allRecords: MemoryRecord[];
@@ -142,6 +150,26 @@ export function MemoryDetailBody({
           )}
         </Section>
 
+        {record.knowledge && (
+          <Section label="What Lilith holds now">
+            <ul className="space-y-1.5" data-knowledge-fields>
+              {Object.entries(record.knowledge.fields).map(([field, f]) => (
+                <li key={field} className="text-caption text-ink-muted" data-field={field} data-label={f.label}>
+                  <span className="text-ink-faint">{field}</span>{" "}
+                  <span className="text-ink">{f.current ?? "—"}</span>{" "}
+                  <span className="text-micro text-ink-faint">· {FIELD_LABEL[f.label] ?? f.label}</span>
+                  {f.received != null && (
+                    <span className="block text-micro text-ink-faint">the message said: {f.received}</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {record.knowledge.application && (
+              <p className="mt-2 text-micro text-ink-faint">Application: {record.knowledge.application.toLowerCase()} by you</p>
+            )}
+          </Section>
+        )}
+
         <Section label="About">
           {record.entities.length === 0 ? (
             <NotStated>The source attached no entities to this memory.</NotStated>
@@ -155,7 +183,10 @@ export function MemoryDetailBody({
                     <div className="flex items-center gap-2">
                       <EIcon className="h-3.5 w-3.5 shrink-0 text-cyan-bright" />
                       <span className="min-w-0 truncate text-compact text-ink">{e.label}</span>
-                      <span className="shrink-0 text-micro text-ink-faint">{ENTITY_META[e.type].label}</span>
+                      <span className="shrink-0 text-micro text-ink-faint">
+                        {ENTITY_META[e.type].label}
+                        {e.relation === "evidence" ? " · named in message" : ""}
+                      </span>
                       {onFilterEntity && (
                         <button
                           type="button"
