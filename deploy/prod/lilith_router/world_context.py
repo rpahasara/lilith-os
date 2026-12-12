@@ -44,6 +44,19 @@ import urllib.request
 
 from pathlib import Path
 
+try:                                         # CI2 PR-2: per-turn grounding telemetry (observability only)
+    from . import grounding_trace as _gt
+except ImportError:                          # loaded outside the package (tests that exec this file alone)
+    import grounding_trace as _gt            # type: ignore
+
+
+def _gtn(name, *args, **kwargs):
+    """CI2 PR-2: call one telemetry function; a telemetry failure never reaches the turn."""
+    try:
+        getattr(_gt, name)(*args, **kwargs)
+    except Exception:
+        pass
+
 
 def _client_request(url):
     """Phase A4-1: a plain GET of url with the router's scoped Core API credential (LILITH_OS_ROUTER_READ_TOKEN,
@@ -511,6 +524,62 @@ def _title_without_career_read(app_id):
     return "Follow up on application {aid}".format(aid=app_id)
 
 
+def _world_scope(entity_type, entity_id):
+    return "entity" if entity_id else ("entity_type" if entity_type else "all")
+
+
+def _traced_fetch_world(original):
+    """CI2 PR-2: note the scope and size of each World-Model read; the read itself is unchanged."""
+    def fetch_world(entity_type=None, entity_id=None):
+        world = original(entity_type=entity_type, entity_id=entity_id)
+        _gtn("note_world_read", _world_scope(entity_type, entity_id), world)
+        return world
+    return fetch_world
+
+
+def _traced_belief_block(original, topk_default):
+    """CI2 PR-2: note which beliefs the block shows, computed by the same rule as the PROD function (it filters to
+    the focus entity when one matches, then keeps the first TOPK in the order the World Model returned)."""
+    def build_belief_block(world, focus_entity_id=None, topk=topk_default):
+        result = original(world, focus_entity_id=focus_entity_id, topk=topk)
+        try:
+            beliefs = list((world or {}).get("beliefs") or [])
+            focus = None
+            if focus_entity_id:
+                focused = [b for b in beliefs if str(b.get("entity_id")) == str(focus_entity_id)]
+                focus = "explicit_entity" if focused else "explicit_entity_not_found"
+                beliefs = focused or beliefs
+            _gtn("note_beliefs", beliefs[: max(0, int(topk))], len(beliefs), "source_order_topk", focus, lane="cognitive")
+        except Exception:
+            pass
+        return result
+    return build_belief_block
+
+
+def _traced_reasoning_input(original):
+    """CI2 PR-2: note what the reasoning input carries (belief refs, Executive focus) and why; input unchanged."""
+    def select_reasoning_input(message, session_key, rintent, snapshot, channel=None):
+        ri = original(message, session_key, rintent, snapshot, channel=channel)
+        try:
+            ri = ri or {}
+            refs = list(ri.get("relevantBeliefs") or [])
+            bounded = ri.get("boundedBy") == "workspace"
+            _gtn("note_beliefs", refs, len(refs), "workspace_selected" if bounded else "source_order_topk",
+                             "workspace" if bounded else None, lane="reasoning")
+            prim = (snapshot or {}).get("primaryFocus") or {}
+            selected = bool(prim.get("isFocusGoal")) and not prim.get("userReferenced")
+            why = (snapshot or {}).get("selectionReason") if prim else None
+            _gtn("note_executive", selected, why if selected else ("user_referenced" if prim.get("userReferenced") else why),
+                               in_context=bool(ri.get("currentFocus")),
+                               source="workspace_primary" if selected else ("focus_continuity" if ri.get("currentFocus") else None))
+            _gtn("note_section", "reasoning_input", True, "workspace" if bounded else "unbounded_builder",
+                             len(refs), False)
+        except Exception:
+            pass
+        return ri
+    return select_reasoning_input
+
+
 def _load_legacy():
     """Compile the PROD module from the exact bytes whose digest matched, then replace its I/O seam."""
     try:
@@ -536,6 +605,10 @@ def _load_legacy():
         module.detect_ethics_intent = hardened_ethics_intent
         _PROD_TURN_EVIDENCE = module.build_turn_evidence
         module.build_turn_evidence = hardened_turn_evidence
+        # CI2 PR-2: telemetry wrappers (same arguments, same results; they only note what was read and shown)
+        module.fetch_world = _traced_fetch_world(module.fetch_world)
+        module.build_belief_block = _traced_belief_block(module.build_belief_block, module.TOPK)
+        module.select_reasoning_input = _traced_reasoning_input(module.select_reasoning_input)
         if _GOAL_POLICY_ANCHOR in module.GOAL_POLICY:      # G3: the prompt offered both the id and the title, and never said which to use
             module.GOAL_POLICY = module.GOAL_POLICY.replace(_GOAL_POLICY_ANCHOR, _GOAL_TITLE_RULE + _GOAL_POLICY_ANCHOR, 1)
         if _WORLD_FALLBACK_ANCHOR in module.FALLBACK_POLICY:
@@ -588,7 +661,13 @@ def _entry(name, unavailable=_raise_unavailable):
             return _private_intent(result)
         if name in ("build_grounding", "build_goal_grounding"):
             suffix, action = result
-            return _cap(suffix), action
+            capped = _cap(suffix)
+            section = "world_grounding" if name == "build_grounding" else "goal_grounding"
+            _gtn("note_section", section, bool(capped), None if capped else "empty",
+                             len(capped) if isinstance(capped, str) else 0,
+                             isinstance(suffix, str) and capped is not suffix and capped != suffix)
+            _gtn("note_context_text", capped)
+            return capped, action
         return result
     call.__name__ = call.__qualname__ = name
     if _LEGACY is not None:
@@ -612,7 +691,16 @@ select_reasoning_input_m = _entry("select_reasoning_input_m")
 build_planning_input = _entry("build_planning_input")
 build_ethical_input = _entry("build_ethical_input")
 
+def explicit_subject(intent):
+    """CI2 PR-2: (ref, kind) of the subject an intent names explicitly (the private application number), else None.
+    For the gateway's telemetry only; the ref is pseudonymised before it is logged."""
+    if isinstance(intent, dict) and intent.get(_PRIVATE_APP) is not None:
+        return "career.application:%s" % intent[_PRIVATE_APP], "career.application"
+    return None
+
+
 GATEWAY_API = (
+    "explicit_subject",
     "detect_intent", "detect_goal_intent", "detect_reasoning_intent", "detect_planning_intent",
     "detect_ethics_intent", "build_grounding", "build_goal_grounding", "build_attention_candidates",
     "build_motivation_snapshot", "motivation_candidates", "motivation_trace", "select_reasoning_input_m",

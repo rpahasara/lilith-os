@@ -57,6 +57,15 @@ from . import promise_guard as _promise_guard
 from . import commitments as _commitments
 from . import timeline as _timeline
 from . import world_context as _world_context
+from . import grounding_trace as _gt
+
+
+def _gtn(name, *args, **kwargs):
+    """CI2 PR-2: call one telemetry function; a telemetry failure never reaches the turn."""
+    try:
+        getattr(_gt, name)(*args, **kwargs)
+    except Exception:
+        pass
 from .classifier import SOCIAL, WORK, classify
 from .state import STATE
 
@@ -139,6 +148,12 @@ def log_turn_end(ctx, *, agent=None, result=None, guard_changed=False, d1_record
             rec.update(_tc.current().summary())          # P-3: typed TurnContext summary (keys, ids, flags)
         except Exception:
             pass
+        try:                                             # CI2 PR-2: grounding telemetry (ids pseudonymised, no text)
+            grounding = _grounding_summary(rec.get("answered_by"), rec.get("route"), owner=rec.get("owner"))
+            if grounding:
+                rec["grounding"] = grounding
+        except Exception:
+            pass
         if cfg.promise_guard_mode == "shadow":           # P-4: promise backed by an accepted scheduler job? (flags)
             try:
                 rec.update(_promise_guard.check(result.get("final_response"), result.get("messages")))
@@ -147,6 +162,28 @@ def log_turn_end(ctx, *, agent=None, result=None, guard_changed=False, d1_record
         _append_log(cfg, rec)
     except Exception:
         logger.debug("lilith_router: turn-end record failed", exc_info=True)
+
+
+def _grounding_summary(answered_by, route, owner=False):
+    """The turn's grounding trace, with the reply path's context sources when no lane named them. The sources of the
+    full agent's own prompt are not observed here; they are reported as such (agent_default), never assumed."""
+    out = _gt.summary()
+    if out is None:
+        return None
+    if "sources" not in out:
+        srcs = set()
+        sections = {x["name"] for x in out.get("sections") or [] if x.get("included")}
+        if "world_grounding" in sections or "reasoning_input" in sections:
+            srcs.add("world_model")
+        if "goal_grounding" in sections or (out.get("executive") or {}).get("in_context"):
+            srcs.add("goals")
+        if answered_by == "agent":
+            srcs.add("agent_default")
+        elif answered_by == "lean":
+            srcs.update(("persona", "recent_turns") + (("personal_profile",) if owner else ()))
+        if srcs:
+            out["sources"] = sorted(srcs)
+    return out
 
 
 def _rotate_if_full(path, max_bytes: int) -> None:
@@ -175,12 +212,18 @@ def _append_log(cfg, record: dict) -> None:
         logger.debug("lilith_router: decision log write failed", exc_info=True)
 
 
+def _intent_reason(intent, flags):
+    """Which intent flags fired (names only)."""
+    return ",".join(f for f in flags if (intent or {}).get(f)) or None
+
+
 def _log_decision(cfg, platform, chat_id, decision, live, message) -> None:
     """Append one JSON line describing the routing decision. Never raises.
 
     No secrets and no message text are logged (F9-A D-2): only the decision
     and non-content metadata from :func:`_message_meta`.
     """
+    _gtn("note_route", "classifier", decision.mode if live else "shadow", decision.reason)
     try:
         record = {
             "ts": round(time.time(), 3),
@@ -200,6 +243,7 @@ def _log_decision(cfg, platform, chat_id, decision, live, message) -> None:
 
 def _log_cognitive(cfg, platform, chat_id, intent, cog_mode, message) -> None:
     """Append one JSON line describing a cognitive-lane decision. Never raises."""
+    _gtn("note_route", "cognitive", cog_mode, _intent_reason(intent, ("belief", "pending", "draft")))
     try:
         record = {
             "ts": round(time.time(), 3),
@@ -218,8 +262,22 @@ def _log_cognitive(cfg, platform, chat_id, intent, cog_mode, message) -> None:
         logger.debug("lilith_router: cognitive log write failed", exc_info=True)
 
 
+def _note_explicit_subject(intent) -> None:
+    """CI2 PR-2: the subject as the PROD detectors resolve it today: an explicit application number in the current
+    message, or none. (PR-3 adds the conversational resolver; its methods are recorded through the same field.)"""
+    try:
+        named = _world_context.explicit_subject(intent)
+        if named is not None:
+            _gtn("note_subject", named[0], named[1], "explicit_number")
+        elif (_gt._cur() or {}).get("subject") is None:
+            _gtn("note_subject", None, None, "none")
+    except Exception:
+        pass
+
+
 def _log_goal(cfg, platform, chat_id, gintent, goal_mode, message) -> None:
     """Append one JSON line describing a goal-lane decision. Never raises."""
+    _gtn("note_route", "goal", goal_mode, _intent_reason(gintent, ("goal_query", "goal_create")))
     try:
         record = {
             "ts": round(time.time(), 3),
@@ -237,6 +295,7 @@ def _log_goal(cfg, platform, chat_id, gintent, goal_mode, message) -> None:
 
 def _log_reasoning(cfg, platform, chat_id, rintent, mode, message, trace) -> None:
     """Append one JSON line describing a reasoning-lane decision (safe, non-CoT)."""
+    _gtn("note_route", "reasoning", mode, (rintent or {}).get("mode"))
     try:
         record = {
             "ts": round(time.time(), 3),
@@ -710,6 +769,9 @@ def _note_social_route(cfg, platform, chat_id, route, reason="") -> None:
             _route_warned[reason] = now
             logger.warning("lilith_router: social route unavailable (%s); "
                            "native model with social policy", reason)
+    _gtn("note_route", "social", route, reason or None)
+    if route == "native_with_policy":
+        _gtn("note_fallback", "social_lean", reason or "unspecified")
     try:
         _turn_route.set(route)
         record = {"ts": round(time.time(), 3), "platform": platform, "chat_id": str(chat_id or ""),
@@ -746,6 +808,7 @@ def route_turn(
     _social_lean.LAST_USAGE.set(None)
     _canonical_memory.set_owner_turn(False)
     tctx = _tc.begin()                                   # P-3: a fresh, ephemeral TurnContext for this turn
+    _gtn("begin")                                          # CI2 PR-2: a fresh grounding trace (observability only)
     try:
         source = getattr(ctx, "source", None)
         if source is not None:
@@ -1049,6 +1112,7 @@ def _route_turn_impl(
         except Exception:
             rintent = None
         if rintent and rintent.get("any"):
+            _note_explicit_subject(rintent)
             reasoning_live = cfg.reasoning_is_live(platform, str(chat_id))
             # -- Slice 10 Global Workspace: bounded attention selection --
             # Build an ephemeral WorkspaceSnapshot from durable source refs and
@@ -1101,6 +1165,8 @@ def _route_turn_impl(
                     from . import reasoning as _reasoning
                     r_result, r_trace = _reasoning.run_reasoning(ri)
                     _log_reasoning(cfg, platform, chat_id, rintent, "live", message, r_trace)
+                    if not (r_result and r_result.get("answer")):
+                        _gtn("note_fallback", "reasoning", "no_valid_answer")
                     if r_result and r_result.get("answer"):
                         # Record WORK so the social guard leaves this grounded
                         # reasoning answer untouched; it still passes through
@@ -1119,6 +1185,7 @@ def _route_turn_impl(
         except Exception:
             intent = None
         if intent and intent.get("any"):
+            _note_explicit_subject(intent)
             cog_live = cfg.cognitive_is_live(platform, str(chat_id))
             _log_cognitive(
                 cfg, platform, chat_id, intent, "live" if cog_live else "shadow", message
@@ -1151,6 +1218,7 @@ def _route_turn_impl(
                         "force_rebuild": True,             # guarantee grounding applies
                         "mode": "cognitive",
                     }
+                _gtn("note_fallback", "cognitive", "grounding_unavailable")
                 # Grounding unavailable -> fall through to normal routing below.
             # Shadow mode -> observed + logged only; fall through unchanged.
     # ── end cognitive lane ──
@@ -1252,6 +1320,9 @@ def _route_turn_impl(
                     if _tc.lean_timeline_text(tctx):
                         tctx.timeline_delivered = "lean"   # record-level: the fast path got the plain-header note
                     _note_social_route(cfg, platform, chat_id, "groq_lean")
+                    # CI2 PR-2: what the lean call was given (categories only); it never reads the World Model
+                    _gtn("note_sources", ("persona", "recent_turns")
+                                     + (("personal_profile",) if _canonical_memory.owner_turn() else ()))
                     return {"final_response": text, "mode": SOCIAL}
             return native_with_policy("lean:" + why)
         groq_route = runner._resolve_turn_agent_config(
