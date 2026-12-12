@@ -30,9 +30,9 @@ _PATTERNS = {
     "source": r"where (did|does|do) .{0,40}(come from|learn|hear|get|find)|how do you know|what('?s| is) (the|your) source|"
               r"\bsources?\b|provenance|evidence|who (said|told)|based on\b|what makes you (say|think)|why do you think",
     "history": r"\bhistory\b|\b(was|is|has|were|are|have) (it|that|this|they|he|she) always\b|always been|(has|did|was|have) .{0,30}(chang|correct|updat|revis)|used to|originally|previously|"
-               r"before (that|this)|earlier|what did .{0,30}(message|email|mail|letter) say",
+               r"before (that|this)|\bbefore\s*\??\s*$|\bdown as\b|\b(previous|prior|old|earlier) (value|version|status|stage|name|entry)\b|earlier|what did .{0,30}(message|email|mail|letter) say",
     "correction": r"correct(ed|ion)?\b|confirm(ed|ation)?\b|did i (say|confirm|tell|correct)|who confirmed",
-    "verification": r"\bverif(y|ied|ication)\b|is (that|it|this) (true|real|accurate|right|correct)|fact[- ]check",
+    "verification": r"\bverif(y|ied|ication)\b|is (that|it|this)( \w+){0,2} (true|real|accurate|right|correct)\b|fact[- ]check",
     "external": r"look (it|that|this) up|search (for|online|the web)|\bonline\b|\bwebsite\b|\bnews\b|research",
 }
 _COMPILED = {k: re.compile(v, re.IGNORECASE) for k, v in _PATTERNS.items()}

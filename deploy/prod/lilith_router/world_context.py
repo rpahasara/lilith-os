@@ -583,12 +583,29 @@ def _live_subject():
     return None
 
 
+HISTORY_INDEX_MAX = 8      # history reads per turn for the entity index (owner-corrected beliefs only)
+
+
 def _build_entity_index():
-    """One World-Model read (all beliefs) -> EntityIndex, or None when the World Model is unavailable."""
+    """One World-Model read (all beliefs) -> EntityIndex, or None when the World Model is unavailable.
+
+    The /os/world wire carries current values only. Earlier values (what a received message said before the owner
+    corrected it) are read for the few beliefs where they can differ, owner-corrected ones, through
+    the exact-key history read, so a name the conversation uses from an earlier record still finds its entity. What
+    the owner hid is withheld by the Core API and never indexed."""
     world = _LEGACY.fetch_world()
     if world is None:
         return None
-    return _subject.EntityIndex((world or {}).get("beliefs") or [])
+    beliefs = [dict(b) for b in (world or {}).get("beliefs") or [] if isinstance(b, dict)]
+    wanted = [b for b in beliefs if b.get("owner_correction")]
+    for b in wanted[:HISTORY_INDEX_MAX]:
+        path = belief_history_path(b.get("key"))
+        detail = _LEGACY._get_json(path) if path else None
+        hist = (detail or {}).get("history") if isinstance(detail, dict) and detail.get("key") == b.get("key") else None
+        if isinstance(hist, dict) and not isinstance(hist.get("withheld"), str):
+            b["history"] = [{"value": v.get("value")} for v in (hist or {}).get("values") or []
+                            if isinstance(v, dict) and not v.get("current") and v.get("value") != b.get("value")]
+    return _subject.EntityIndex(beliefs)
 
 
 def _subject_tag_hits(text, e):

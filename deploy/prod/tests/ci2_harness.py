@@ -39,6 +39,8 @@ def belief(entity_type, entity_id, predicate, value, epistemic="INFERRED", lifec
         b["history"] = history
     if revision is not None:
         b["correction_revision"] = revision
+        # the real wire's marker of an owner-corrected belief (GET /os/world beliefs carry it)
+        b["owner_correction"] = {"state": "CONFIRMED", "scope": "field", "correction_id": "wco.synthetic%d" % revision}
     return b
 
 
@@ -141,6 +143,9 @@ class FakeCore:
         et, eid = (q.get("entity_type") or [None])[0], (q.get("entity_id") or [None])[0]
         out["beliefs"] = [b for b in out["beliefs"] if (not et or b["entity_type"] == et)
                           and (not eid or b["entity_id"] == eid)]
+        for b in out["beliefs"]:
+            b.pop("history", None)          # the real /os/world wire has current values only; history is ?history=1
+            b.pop("history_override", None)
         return out
 
     def answer(self, path, q):
